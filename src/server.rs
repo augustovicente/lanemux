@@ -42,7 +42,7 @@ use crate::provider::{
     ByteStream, ChatBody, ChatRequest, ChatResponse, HttpProvider, Provider, UnavailableProvider,
     UpstreamError, build_client,
 };
-use crate::router::{Decision, Excluded, RouteError, Router};
+use crate::router::{Decision, Excluded, RouteArm, RouteError, RouteRequest, Router};
 use crate::secret::Secret;
 use crate::spec::ProviderSpec;
 use crate::state::{FailureKind, RuntimeState};
@@ -55,6 +55,7 @@ use crate::sync::Scheduler;
 
 const DECISION_HEADER: &str = "x-lanemux-decision";
 const WARNING_HEADER: &str = "x-lanemux-warning";
+const FAILOVER_HEADER: &str = "x-lanemux-failover";
 const COMPRESSION_HEADER: &str = "x-lanemux-compression";
 const COMPRESSION_REQUEST_HEADER: &str = "x-lanemux-compression";
 const MODE_HEADER: &str = "x-lanemux-mode";
@@ -464,10 +465,12 @@ async fn chat_completions(
     // The global pass above already gave an over-cap request its one caveman
     // rewrite. If that still does not fit the on-device window, the ladder
     // gives up; it never compresses the same prompt a second time.
-    let mut decision = state
+    let plan = state
         .router
-        .choose_with(&route_request, &catalog, state.runtime.as_ref())
+        .plan_with(&route_request, &catalog, state.runtime.as_ref())
         .map_err(ApiError::from_route)?;
+    let mut decision = plan.decision;
+    let mut fallbacks = plan.fallbacks;
     let compression = compress_this.then_some(compression);
     let on_device_compressed = was_over_cap
         && decision.degraded.iter().any(|step| step == "on-device")
@@ -477,142 +480,434 @@ async fn chat_completions(
         state.router.mark_degraded(&mut decision, "compressed");
     }
 
-    let provider = state
-        .providers
-        .iter()
-        .find(|provider| provider.id() == decision.provider_id)
-        .cloned()
-        .ok_or_else(|| {
-            ApiError::internal(format!(
-                "catalog selected provider `{}`, which is not configured",
-                decision.provider_id
-            ))
-        })?;
-
     // Reserve the worst-case spend first. This is the atomic half of budget
     // admission: two concurrent requests cannot both take the last cent.
-    let reserved = match decision.mode.as_deref() {
+    let mut reserved = reserve_first(&state, &decision, &route_request)?;
+
+    // Every upstream this request could not use: an attempt that failed, or a
+    // candidate skipped because its breaker/quota window is still cooling.
+    let mut exhausted: Vec<Exhausted> = Vec::new();
+    let max_attempts = state.config.router.max_attempts.max(1) as usize;
+    let mut attempts = 0usize;
+    let estimate = route_request.estimate;
+
+    loop {
+        attempts += 1;
+        let provider = state
+            .providers
+            .iter()
+            .find(|provider| provider.id() == decision.provider_id)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::internal(format!(
+                    "catalog selected provider `{}`, which is not configured",
+                    decision.provider_id
+                ))
+            })?;
+
+        // Reserve and dispatch the hedge arm only when the router planned one
+        // and admission still has room. A failed reservation simply drops the
+        // hedge; it never fails the primary.
+        let active_hedge = prepare_hedge(&state, &decision);
+
+        // Optimistic quota reservation before dispatch. A failed request still
+        // spent a slot upstream; only the headers or a 429 can correct it.
+        state.runtime.take_quota(&decision.provider_id);
+        let started = Instant::now();
+
+        let outcome = if let Some((arm, hedge_provider, hedge_reserved)) = active_hedge {
+            let primary_request =
+                rewrite_body(payload.clone(), &decision.model_id, decision.max_tokens);
+            let hedge_request = rewrite_body(payload.clone(), &arm.model_id, arm.max_tokens);
+            hedged_completion(
+                state.clone(),
+                provider,
+                hedge_provider,
+                primary_request,
+                hedge_request,
+                decision.clone(),
+                arm,
+                reserved,
+                hedge_reserved,
+                estimate,
+            )
+            .await
+        } else {
+            // The body is passed through; only the model id and the clamped
+            // `max_tokens` are rewritten. Tool definitions are never
+            // round-tripped through a narrower struct.
+            let request = rewrite_body(payload.clone(), &decision.model_id, decision.max_tokens);
+            match provider.chat(request).await {
+                Ok(upstream) => Ok(settle_arm(
+                    &state, &decision, estimate, upstream, None, started, reserved,
+                )),
+                Err(error) => {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let kind = FailureKind::from_upstream(&error);
+                    state.runtime.observe_failure(
+                        &decision.provider_id,
+                        &decision.model_id,
+                        kind,
+                        error.status_code(),
+                        Some(latency_ms),
+                        error.retry_after(),
+                    );
+                    state.note_sync_error(&decision.provider_id, kind);
+                    sync_credential_rejection(&state, &decision.provider_id, kind);
+                    release_reservation(&state, &decision, reserved);
+                    state.router.break_pin(decision.session.as_deref());
+                    state.runtime.record_request(RequestRecord {
+                        at: state.runtime.now_ms(),
+                        provider: decision.provider_id.clone(),
+                        model: decision.model_id.clone(),
+                        mode: decision.mode.clone(),
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        cost_usd: None,
+                        estimated: false,
+                        latency_ms: Some(latency_ms),
+                        outcome: format!("error:{}", kind.as_str()),
+                        compression: decision
+                            .compression
+                            .as_ref()
+                            .map(CompressionReport::log_value),
+                    });
+                    Err(AttemptFailure::single(
+                        &decision.provider_id,
+                        &decision.model_id,
+                        error,
+                    ))
+                }
+            }
+        };
+
+        match outcome {
+            Ok(response) => return Ok(with_failover_header(response, &exhausted)),
+            Err(failure) => {
+                let retryable = failure.retryable();
+                exhausted.extend(failure.exhausted);
+                if !retryable || attempts >= max_attempts {
+                    return Err(exhausted_error(&exhausted, &decision));
+                }
+                match next_dispatch(&state, &mut fallbacks, &decision, &mut exhausted) {
+                    Some((next, next_reserved)) => {
+                        decision = next;
+                        reserved = next_reserved;
+                    }
+                    None => return Err(exhausted_error(&exhausted, &decision)),
+                }
+            }
+        }
+    }
+}
+
+// ---- failover -----------------------------------------------------------
+
+/// One upstream a request could not use, with its reason and cool-down.
+/// Attempted failures and skipped cooling candidates share the list so the
+/// final error names every endpoint and retry-after the request saw.
+struct Exhausted {
+    provider: String,
+    model: Option<String>,
+    kind: Option<FailureKind>,
+    reason: String,
+    retry_after: Option<Duration>,
+    /// The original failure, kept so a single-upstream error is byte-for-byte
+    /// the response it always was.
+    error: Option<UpstreamError>,
+}
+
+impl Exhausted {
+    fn from_upstream(provider: &str, model: &str, error: &UpstreamError) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            model: Some(model.to_owned()),
+            kind: Some(FailureKind::from_upstream(error)),
+            reason: error.to_string(),
+            retry_after: error.retry_after(),
+            error: Some(error.clone()),
+        }
+    }
+
+    fn skipped(
+        provider: &str,
+        model: &str,
+        kind: Option<FailureKind>,
+        reason: String,
+        retry_after: Option<Duration>,
+    ) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            model: Some(model.to_owned()),
+            kind,
+            reason,
+            retry_after,
+            error: None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match &self.model {
+            Some(model) => format!("{}/{}", self.provider, model),
+            None => self.provider.clone(),
+        }
+    }
+}
+
+/// Why one dispatch attempt produced no response. `retryable` is true only
+/// when every upstream that failed is worth trying elsewhere.
+struct AttemptFailure {
+    exhausted: Vec<Exhausted>,
+    retryable: bool,
+}
+
+impl AttemptFailure {
+    fn single(provider: &str, model: &str, error: UpstreamError) -> Self {
+        Self {
+            retryable: retryable(&error),
+            exhausted: vec![Exhausted::from_upstream(provider, model, &error)],
+        }
+    }
+
+    fn pair(first: (&str, &str, UpstreamError), second: (&str, &str, UpstreamError)) -> Self {
+        Self {
+            retryable: retryable(&first.2) && retryable(&second.2),
+            exhausted: vec![
+                Exhausted::from_upstream(first.0, first.1, &first.2),
+                Exhausted::from_upstream(second.0, second.1, &second.2),
+            ],
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        self.retryable
+    }
+}
+
+/// Whether another endpoint could plausibly succeed. A 429, a spent quota, a
+/// 5xx or a network error is the upstream's problem; a malformed request, a
+/// missing model or a credential error would fail everywhere it was replayed.
+fn retryable(error: &UpstreamError) -> bool {
+    matches!(
+        FailureKind::from_upstream(error),
+        FailureKind::RateLimit | FailureKind::Quota | FailureKind::Server | FailureKind::Network
+    )
+}
+
+fn reserve_amount(state: &AppState, mode: Option<&str>, worst_case: f64) -> Result<f64, String> {
+    match mode {
         Some(mode_id) => {
             let mode = state
                 .config
                 .mode(mode_id)
-                .ok_or_else(|| ApiError::internal(format!("unknown mode `{mode_id}`")))?;
-            state
-                .runtime
-                .try_reserve_budget(mode, decision.worst_case)
-                .map_err(|reason| {
-                    ApiError::from_route(RouteError::NoEligible {
-                        model: route_request.raw_model.clone(),
-                        mode: mode_id.to_owned(),
-                        excluded: vec![Excluded {
-                            provider: decision.provider_id.clone(),
-                            model: Some(decision.model_id.clone()),
-                            reason,
-                        }],
-                        retry_after: None,
-                    })
-                })?
+                .ok_or_else(|| format!("unknown mode `{mode_id}`"))?;
+            state.runtime.try_reserve_budget(mode, worst_case)
         }
-        None => 0.0,
-    };
+        None => Ok(0.0),
+    }
+}
 
-    // Reserve and dispatch the hedge arm only when the router planned one and
-    // admission still has room. A failed reservation simply drops the hedge;
-    // it never fails the primary.
-    let mut active_hedge: Option<(crate::router::HedgeArm, Arc<dyn Provider>, f64)> = None;
-    if let Some(arm) = decision.hedge.clone() {
-        if let Some(hedge_provider) = state
+/// The first reservation keeps its historical failure shape: a 503 naming the
+/// endpoint and the budget reason.
+fn reserve_first(
+    state: &AppState,
+    decision: &Decision,
+    route_request: &RouteRequest,
+) -> Result<f64, ApiError> {
+    reserve_amount(state, decision.mode.as_deref(), decision.worst_case).map_err(|reason| {
+        ApiError::from_route(RouteError::NoEligible {
+            model: route_request.raw_model.clone(),
+            mode: decision.mode.clone().unwrap_or_default(),
+            excluded: vec![Excluded {
+                provider: decision.provider_id.clone(),
+                model: Some(decision.model_id.clone()),
+                reason,
+            }],
+            retry_after: None,
+        })
+    })
+}
+
+/// Reserve and return the hedge arm only when the router planned one and
+/// admission still has room. A failed reservation drops the hedge; it never
+/// fails the primary.
+fn prepare_hedge(
+    state: &AppState,
+    decision: &Decision,
+) -> Option<(RouteArm, Arc<dyn Provider>, f64)> {
+    let arm = decision.hedge.clone()?;
+    let hedge_provider = state
+        .providers
+        .iter()
+        .find(|provider| provider.id() == arm.provider_id)
+        .cloned()?;
+    let hedge_reserved = reserve_amount(state, decision.mode.as_deref(), arm.worst_case).ok()?;
+    Some((arm, hedge_provider, hedge_reserved))
+}
+
+/// The next endpoint in the planned order that is neither already tried nor
+/// cooling down. A cooling candidate is skipped with its retry-after recorded,
+/// never slept on.
+fn next_dispatch(
+    state: &AppState,
+    fallbacks: &mut Vec<RouteArm>,
+    base: &Decision,
+    exhausted: &mut Vec<Exhausted>,
+) -> Option<(Decision, f64)> {
+    while !fallbacks.is_empty() {
+        let arm = fallbacks.remove(0);
+        let already_tried = exhausted.iter().any(|entry| {
+            entry.provider == arm.provider_id
+                && entry.model.as_deref() == Some(arm.model_id.as_str())
+        });
+        if already_tried {
+            continue;
+        }
+        if !state
             .providers
             .iter()
-            .find(|provider| provider.id() == arm.provider_id)
-            .cloned()
+            .any(|provider| provider.id() == arm.provider_id)
         {
-            let hedge_reserved = match decision.mode.as_deref() {
-                Some(mode_id) => {
-                    let mode = state
-                        .config
-                        .mode(mode_id)
-                        .ok_or_else(|| ApiError::internal(format!("unknown mode `{mode_id}`")))?;
-                    state.runtime.try_reserve_budget(mode, arm.worst_case).ok()
-                }
-                None => Some(0.0),
-            };
-            if let Some(hedge_reserved) = hedge_reserved {
-                active_hedge = Some((arm, hedge_provider, hedge_reserved));
+            continue;
+        }
+        let mode = base
+            .mode
+            .as_deref()
+            .and_then(|mode_id| state.config.mode(mode_id));
+        if let Some(reason) =
+            state
+                .runtime
+                .admission_exclusion(&arm.provider_id, &arm.model_id, mode, arm.worst_case)
+        {
+            let retry_after = cooling_remaining(state, &arm.provider_id, &arm.model_id);
+            exhausted.push(Exhausted::skipped(
+                &arm.provider_id,
+                &arm.model_id,
+                None,
+                reason,
+                retry_after,
+            ));
+            continue;
+        }
+        let reserved = match reserve_amount(state, base.mode.as_deref(), arm.worst_case) {
+            Ok(reserved) => reserved,
+            Err(reason) => {
+                exhausted.push(Exhausted::skipped(
+                    &arm.provider_id,
+                    &arm.model_id,
+                    None,
+                    reason,
+                    None,
+                ));
+                continue;
             }
+        };
+        tracing::warn!(
+            from = %format!("{}/{}", base.provider_id, base.model_id),
+            to = %format!("{}/{}", arm.provider_id, arm.model_id),
+            "upstream unavailable; failing over"
+        );
+        let decision = state.router.next_attempt(base, &arm);
+        return Some((decision, reserved));
+    }
+    None
+}
+
+/// Millis until an endpoint's breaker and every exhausted quota window are
+/// clear again. The later of the two is the honest wait.
+fn cooling_remaining(state: &AppState, provider: &str, model: &str) -> Option<Duration> {
+    let now = state.runtime.now_ms();
+    let breaker = state
+        .runtime
+        .breaker_view(provider, model)
+        .open_until
+        .map(|until| Duration::from_millis((until - now).max(0) as u64));
+    let quota = state
+        .runtime
+        .quota_snapshot()
+        .into_iter()
+        .filter(|(row_provider, _, _)| row_provider == provider)
+        .filter_map(|(_, _, window)| window.exhausted_until)
+        .filter(|until| *until > now)
+        .map(|until| Duration::from_millis((until - now) as u64))
+        .min();
+    match (breaker, quota) {
+        (Some(breaker), Some(quota)) => Some(breaker.max(quota)),
+        (breaker, quota) => breaker.or(quota),
+    }
+}
+
+/// Name the upstreams that were exhausted on a successful failover, so the
+/// response itself says where the answer did not come from.
+fn with_failover_header(mut response: Response, exhausted: &[Exhausted]) -> Response {
+    if exhausted.is_empty() {
+        return response;
+    }
+    let value = exhausted
+        .iter()
+        .map(Exhausted::label)
+        .collect::<Vec<_>>()
+        .join(",");
+    if let Ok(value) = HeaderValue::from_str(&value) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(FAILOVER_HEADER), value);
+    }
+    response
+}
+
+/// The final error after every planned endpoint was tried or skipped. A single
+/// failure keeps the exact upstream mapping it always had; a failover
+/// exhaustion lists every upstream and retry-after it saw.
+fn exhausted_error(exhausted: &[Exhausted], decision: &Decision) -> ApiError {
+    if let [only] = exhausted {
+        if let Some(error) = &only.error {
+            return ApiError::from_upstream(error.clone(), decision);
         }
     }
 
-    // Optimistic quota reservation before dispatch. A failed request still
-    // spent a slot upstream; only the headers or a 429 can correct it.
-    state.runtime.take_quota(&decision.provider_id);
-    let estimate = route_request.estimate;
-    let started = Instant::now();
+    let mut lines = Vec::new();
+    let mut entries = Vec::new();
+    let mut retry_after: Option<u64> = None;
+    let mut status = StatusCode::SERVICE_UNAVAILABLE;
+    for entry in exhausted {
+        lines.push(format!("{}: {}", entry.label(), entry.reason));
+        entries.push(Excluded {
+            provider: entry.provider.clone(),
+            model: entry.model.clone(),
+            reason: entry.reason.clone(),
+        });
+        if let Some(after) = entry.retry_after {
+            retry_after =
+                Some(retry_after.map_or(after.as_secs(), |current| current.min(after.as_secs())));
+        }
+        match entry.kind {
+            Some(FailureKind::RateLimit) => status = StatusCode::TOO_MANY_REQUESTS,
+            Some(
+                FailureKind::Quota | FailureKind::Auth | FailureKind::Server | FailureKind::Network,
+            ) if status != StatusCode::TOO_MANY_REQUESTS => status = StatusCode::BAD_GATEWAY,
+            _ => {}
+        }
+    }
 
-    if let Some((arm, hedge_provider, hedge_reserved)) = active_hedge {
-        let primary_request =
-            rewrite_body(payload.clone(), &decision.model_id, decision.max_tokens);
-        let hedge_request = rewrite_body(payload, &arm.model_id, arm.max_tokens);
-        return hedged_completion(
-            state.clone(),
-            provider,
-            hedge_provider,
-            primary_request,
-            hedge_request,
-            decision,
-            arm,
-            reserved,
-            hedge_reserved,
-            estimate,
+    let message = if lines.is_empty() {
+        "no upstream was available".to_owned()
+    } else {
+        format!(
+            "no upstream could serve the request; exhausted: {}",
+            lines.join("; ")
         )
-        .await;
-    }
-
-    // The body is passed through; only the model id and the clamped
-    // `max_tokens` are rewritten. Tool definitions are never round-tripped
-    // through a narrower struct.
-    let request = rewrite_body(payload, &decision.model_id, decision.max_tokens);
-
-    let upstream = match provider.chat(request).await {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            let latency_ms = started.elapsed().as_millis() as u64;
-            let kind = FailureKind::from_upstream(&error);
-            state.runtime.observe_failure(
-                &decision.provider_id,
-                &decision.model_id,
-                kind,
-                error.status_code(),
-                Some(latency_ms),
-                error.retry_after(),
-            );
-            state.note_sync_error(&decision.provider_id, kind);
-            sync_credential_rejection(&state, &decision.provider_id, kind);
-            release_reservation(&state, &decision, reserved);
-            state.router.break_pin(decision.session.as_deref());
-            state.runtime.record_request(RequestRecord {
-                at: state.runtime.now_ms(),
-                provider: decision.provider_id.clone(),
-                model: decision.model_id.clone(),
-                mode: decision.mode.clone(),
-                prompt_tokens: None,
-                completion_tokens: None,
-                cost_usd: None,
-                estimated: false,
-                latency_ms: Some(latency_ms),
-                outcome: format!("error:{}", kind.as_str()),
-                compression: decision
-                    .compression
-                    .as_ref()
-                    .map(CompressionReport::log_value),
-            });
-            return Err(ApiError::from_upstream(error, &decision));
-        }
     };
-
-    Ok(settle_arm(
-        &state, &decision, estimate, upstream, None, started, reserved,
-    ))
+    let mut error = ApiError::new(
+        status,
+        "upstream_error",
+        "upstreams_exhausted",
+        message,
+        decision.header_value(),
+    );
+    error.0.retry_after = retry_after;
+    error.0.excluded = Some(Box::new(excluded_json(&entries)));
+    error
 }
 
 // ---- dispatch -----------------------------------------------------------
@@ -910,7 +1205,7 @@ async fn hedged_completion(
     primary_reserved: f64,
     hedge_reserved: f64,
     estimate: crate::router::RequestEstimate,
-) -> Result<Response, ApiError> {
+) -> Result<Response, AttemptFailure> {
     let started = Instant::now();
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(state.router.hedge_after_ms());
@@ -973,7 +1268,10 @@ async fn hedged_completion(
                             latency,
                         );
                         release_reservation(&state, &decision, hedge_reserved);
-                        return Err(ApiError::from_upstream(error, &decision));
+                        return Err(AttemptFailure::pair(
+                            (&decision.provider_id, &decision.model_id, error),
+                            (&hedge.provider_id, &hedge.model_id, hedge_error),
+                        ));
                     }
                 }
             }
@@ -1054,7 +1352,10 @@ async fn hedged_completion(
                         latency,
                     );
                     release_reservation(&state, &decision, hedge_reserved);
-                    Err(ApiError::from_upstream(error, &decision))
+                    Err(AttemptFailure::pair(
+                        (&decision.provider_id, &decision.model_id, error),
+                        (&hedge.provider_id, &hedge.model_id, secondary_error),
+                    ))
                 }
             }
         }
@@ -1083,7 +1384,10 @@ async fn hedged_completion(
                     );
                     release_reservation(&state, &decision, primary_reserved);
                     state.router.break_pin(decision.session.as_deref());
-                    Err(ApiError::from_upstream(primary_error, &decision))
+                    Err(AttemptFailure::pair(
+                        (&decision.provider_id, &decision.model_id, primary_error),
+                        (&hedge.provider_id, &hedge.model_id, error),
+                    ))
                 }
             }
         }

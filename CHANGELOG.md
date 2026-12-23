@@ -2,6 +2,18 @@
 
 ## 0.1.1
 
+- A rate-limited upstream no longer ends the request. On a retryable upstream
+  failure (`429`, usage limit/quota, `5xx`, network) the gateway now fails over
+  to the next candidate in the mode's ranked order, up to
+  `[router] max_attempts` (default 3), instead of returning the upstream's
+  `Retry-After` and letting the caller retry the same saturated endpoint. The
+  failed upstream's breaker and quota window are updated first, so a retry-after
+  is a cool-down marker: that candidate is skipped while it cools, never slept
+  on. A successful failover names the exhausted upstreams in
+  `X-Lanemux-Failover`; an exhausted pool fails fast with
+  `upstreams_exhausted` and a body listing every upstream and its retry-after.
+  `free` keeps its meaning: failover only ever moves inside the same mode's
+  candidate set.
 - The Apple Intelligence helper (`lanemux-apple`) now ships inside both darwin
   archives, next to `lanemux`. The release job stages the bridge before
   cargo-dist creates the tarball, so the archive and its checksum agree, and
