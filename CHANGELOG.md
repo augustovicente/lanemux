@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1
+## 0.1.2
 
 - A rate-limited upstream no longer ends the request. On a retryable upstream
   failure (`429`, usage limit/quota, `5xx`, network) the gateway now fails over
@@ -14,6 +14,9 @@
   `upstreams_exhausted` and a body listing every upstream and its retry-after.
   `free` keeps its meaning: failover only ever moves inside the same mode's
   candidate set.
+
+## 0.1.1
+
 - The Apple Intelligence helper (`lanemux-apple`) now ships inside both darwin
   archives, next to `lanemux`. The release job stages the bridge before
   cargo-dist creates the tarball, so the archive and its checksum agree, and
