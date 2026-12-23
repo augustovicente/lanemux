@@ -387,6 +387,19 @@ An already-exhausted mode budget is detected before scoring and jumps to step 4.
 
 Step 4 is the reason modes are worth having: a script on `low` in the last week of the month gets slower and cheaper instead of failing, and the header tells it why.
 
+### Failover
+
+A chosen endpoint can still fail before its first byte. On a retryable upstream
+failure (`429`, usage-limit/quota, `5xx`, network) the request moves to the next
+candidate in the **same mode's** ranked order, up to `[router] max_attempts`
+(default 3). The failed endpoint's breaker and quota window are updated first,
+so `Retry-After` is a cool-down marker: that upstream is skipped while it cools,
+never slept on. Each attempt is its own decision row; a successful failover
+names the exhausted upstreams in `X-Lanemux-Failover` and the winner in
+`X-Lanemux-Decision`. When no candidate is left the request fails fast with
+`upstreams_exhausted`, listing every upstream and its retry-after. A pinned
+`<provider>/<model>` has no alternatives and keeps its single-upstream error.
+
 ## 7. Circuit breaker
 
 Per endpoint, sliding window of the last 20 outcomes.

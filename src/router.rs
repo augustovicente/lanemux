@@ -459,9 +459,10 @@ impl Default for RoutingPolicy {
     }
 }
 
-/// The second arm a hedge would start.
+/// One dispatchable endpoint in a planned request. The second arm of a hedge
+/// and every failover alternative behind the chosen endpoint share this shape.
 #[derive(Debug, Clone)]
-pub struct HedgeArm {
+pub struct RouteArm {
     pub provider_id: String,
     pub model_id: String,
     pub score: f64,
@@ -472,6 +473,21 @@ pub struct HedgeArm {
     pub quality: f64,
     pub family: Option<String>,
     pub breakdown: ScoreBreakdown,
+}
+
+/// The historical name for the second arm of a hedge.
+pub type HedgeArm = RouteArm;
+
+/// The ranked dispatch order for one request: the decision that was made and
+/// every endpoint behind it, in the mode's order.
+///
+/// The list is fixed at selection time. A failover after a retryable upstream
+/// failure therefore cannot silently degrade the request (drop tools or vision,
+/// or move to another mode) the way re-running the ladder could.
+#[derive(Debug, Clone)]
+pub struct RoutePlan {
+    pub decision: Decision,
+    pub fallbacks: Vec<RouteArm>,
 }
 
 #[derive(Debug, Clone)]
@@ -1077,9 +1093,26 @@ impl Router {
         catalog: &Catalog,
         live: &dyn AdmissionState,
     ) -> Result<Decision, RouteError> {
+        self.plan_with(request, catalog, live)
+            .map(|plan| plan.decision)
+    }
+
+    /// The full ranked plan for one request: the chosen decision plus the
+    /// endpoints behind it. `chat_completions` keeps the tail so a retryable
+    /// upstream failure can fail over without re-running the ladder.
+    pub fn plan_with(
+        &self,
+        request: &RouteRequest,
+        catalog: &Catalog,
+        live: &dyn AdmissionState,
+    ) -> Result<RoutePlan, RouteError> {
         match &request.target {
             RouteTarget::Pinned { provider, model } => {
-                self.choose_pinned(provider, model, request, catalog, live)
+                let decision = self.choose_pinned(provider, model, request, catalog, live)?;
+                Ok(RoutePlan {
+                    decision,
+                    fallbacks: Vec::new(),
+                })
             }
             RouteTarget::Mode { mode, class } => {
                 let mode = self
@@ -1089,7 +1122,7 @@ impl Router {
                         name: mode.clone(),
                         available: self.available_modes(),
                     })?;
-                self.choose_mode(&mode, *class, request, catalog, live)
+                self.plan_mode(&mode, *class, request, catalog, live)
             }
         }
     }
@@ -1259,18 +1292,18 @@ impl Router {
                 compression: None,
             },
         };
-        self.record_decision(&decision, request);
+        self.record_decision(&decision);
         Ok(decision)
     }
 
-    fn choose_mode(
+    fn plan_mode(
         &self,
         mode: &Mode,
         class: Class,
         request: &RouteRequest,
         catalog: &Catalog,
         live: &dyn AdmissionState,
-    ) -> Result<Decision, RouteError> {
+    ) -> Result<RoutePlan, RouteError> {
         let pin = self.pinned_endpoint(request.normalized.session_key.as_deref());
         let selection = self.selection(mode, class, request, catalog, live, pin.as_ref(), false);
         let Selection {
@@ -1282,7 +1315,7 @@ impl Router {
         } = selection;
 
         if !attempt.candidates.is_empty() {
-            return Ok(self.select(
+            let (decision, fallbacks) = self.select(
                 &selected_mode,
                 mode_from,
                 degraded,
@@ -1290,14 +1323,21 @@ impl Router {
                 request,
                 pin,
                 live,
-            ));
+            );
+            return Ok(RoutePlan {
+                decision,
+                fallbacks,
+            });
         }
 
         // Step 5: on-device, only when a real Apple endpoint exists.
         if !requirements.vision {
             if let Some(decision) = self.on_device(mode, request, catalog, live, &degraded) {
-                self.record_decision(&decision, request);
-                return Ok(decision);
+                self.record_decision(&decision);
+                return Ok(RoutePlan {
+                    decision,
+                    fallbacks: Vec::new(),
+                });
             }
         }
 
@@ -1811,7 +1851,7 @@ impl Router {
         request: &RouteRequest,
         pin: Option<(String, String)>,
         live: &dyn AdmissionState,
-    ) -> Decision {
+    ) -> (Decision, Vec<RouteArm>) {
         let mut candidates = attempt.candidates;
         // A session pin outranks scoring. Eligibility already proved it fits;
         // if it is not in the set it was broken by failure or a breaker.
@@ -1897,7 +1937,39 @@ impl Router {
             session: request.normalized.session_key.clone(),
             compression: None,
         };
-        self.record_decision(&decision, request);
+        self.record_decision(&decision);
+        let fallbacks = candidates.iter().map(arm_from_candidate).collect();
+        (decision, fallbacks)
+    }
+
+    /// Turn a planned alternative into a fresh, recorded decision. The id is
+    /// new because a failover is a new dispatch, not an update of the first.
+    pub fn next_attempt(&self, base: &Decision, arm: &RouteArm) -> Decision {
+        let mut why = base.why.clone();
+        why.push("failover".to_owned());
+        self.note_switch(&arm.provider_id, &arm.model_id);
+        let decision = Decision {
+            id: self.next_decision_id.fetch_add(1, Ordering::SeqCst),
+            provider_id: arm.provider_id.clone(),
+            model_id: arm.model_id.clone(),
+            score: arm.score,
+            mode: base.mode.clone(),
+            mode_from: base.mode_from.clone(),
+            why,
+            degraded: base.degraded.clone(),
+            warning: base.warning.clone(),
+            price: arm.price,
+            worst_case: arm.worst_case,
+            expected_cost: arm.expected_cost,
+            max_tokens: arm.max_tokens,
+            quality: arm.quality,
+            family: arm.family.clone(),
+            breakdown: arm.breakdown.clone(),
+            hedge: None,
+            session: base.session.clone(),
+            compression: base.compression.clone(),
+        };
+        self.record_decision(&decision);
         decision
     }
 
@@ -2115,7 +2187,7 @@ impl Router {
 
     // ---- decision log --------------------------------------------------
 
-    fn record_decision(&self, decision: &Decision, _request: &RouteRequest) {
+    fn record_decision(&self, decision: &Decision) {
         let record = DecisionRecord {
             id: decision.id,
             at: self.clock.now_ms(),
@@ -2452,6 +2524,22 @@ fn costs(
                 + max_tokens.min(EXPECTED_OUTPUT_TOKENS) as f64 * price.pricing.completion,
         ),
         None => (f64::INFINITY, 0.0),
+    }
+}
+
+/// A candidate as a dispatchable arm, for the hedge and the failover tail.
+fn arm_from_candidate(candidate: &Candidate) -> RouteArm {
+    RouteArm {
+        provider_id: candidate.provider_id.clone(),
+        model_id: candidate.model_id.clone(),
+        score: candidate.score,
+        price: candidate.price,
+        worst_case: candidate.worst_case,
+        expected_cost: candidate.expected_cost,
+        max_tokens: candidate.max_tokens,
+        quality: candidate.quality,
+        family: candidate.family.clone(),
+        breakdown: candidate.breakdown.clone(),
     }
 }
 
