@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.4
+
+- `opencode` (Zen, non-go) is now treated as metered/quota-limited for `free`
+  mode by default (same class as `opencode-go`), so Zen pool-quota models are
+  not admitted to `free` mode.
+- Added `[router] free_metered_allow` (`provider/model` ids or glob patterns)
+  to explicitly opt specific metered models into `free` mode. When omitted, the
+  default allowlist is the owner-confirmed quota-free opencode-go contributor
+  models `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`
+  (`monthly_usage: null` in the Go catalog; contributor/training/region caveats
+  apply). Set `free_metered_allow = []` to disable defaults. OpenCode Zen has no
+  default allowlist entry.
+- Admission decisions now make the reason explicit: non-allowlisted metered
+  models report exclusion as metered/quota-limited (not in
+  `router.free_metered_allow`), and allowlisted selections are marked
+  `metered-allowlisted`. `low`, `best`, and custom modes are unchanged.
+
 ## 0.1.3
 
 - `free` mode now excludes metered/quota-limited providers entirely instead of
