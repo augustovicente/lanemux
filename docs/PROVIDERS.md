@@ -38,26 +38,34 @@ Every provider defines "free" differently, so it is data:
 
 ### Metered allowance
 
-A provider may cost nothing per token and still be finite. Copilot is the
-canonical case: its monthly allowance covers every model the account can use,
-and once it is gone the mode name `free` would be a lie if it kept spending
-it. Say so as data, not as a vendor special case:
+A provider may cost nothing per token and still be finite. Copilot has a
+monthly allowance; OpenCode Zen/Go pools are also quota-limited in practice.
+Spending those pools under a mode named `free` would be a lie, so the shape is
+declared as data:
 
 ```toml
 [providers.copilot]
 preset = "copilot"
-metered = true        # zero price per token, but a finite allowance
+metered = true        # zero price per token, but a finite allowance/quota
 ```
 
-`metered` defaults to `false`, and only the `copilot` preset sets it. In
-`free` mode a metered model loses to any unmetered zero-price model of
-comparable capability, whatever the raw score gap; it is used only when no
-unmetered endpoint can serve the request, and that choice is reported as
-`metered-fallback` in the decision terms, `X-Lanemux-Warning` and (when known)
-in `doctor` as `copilot: metered (51/200 this month)`; `lanemux models` marks
-the metered rows with a single `metered` token. `low`, `best` and
-non-free custom modes are unaffected: there, a zero-price model with a finite
-allowance is simply a good deal. `free` still never selects a priced model.
+`metered` defaults to the preset value. The `copilot`, `opencode` (Zen, non-go)
+and `opencode-go` presets set it. In the built-in `free` mode, metered
+providers are excluded by default (the exclusion reason names the provider/model
+and points at `router.free_metered_allow`). `low`, `best` and custom modes are
+unaffected: there, a zero-price model with a finite allowance is scored
+normally.
+
+Specific models can be opted into `free` mode when confirmed quota-free:
+
+```toml
+[router]
+free_metered_allow = ["opencode-go/some-model-id"] # or "opencode-go/*"
+```
+
+The allowlist matches `provider/model` ids or glob patterns with a trailing
+`*`. Default is empty (no metered models admitted in free mode). An allowlisted
+selection is marked `metered-allowlisted` in decision terms/warnings.
 
 Preset fields added after a block was written are reconciled, not ignored. A
 block that states fields (as generated blocks do, even though they carry no
@@ -79,8 +87,8 @@ inherits anything the preset gains and needs no patch.
 | Preset | Base URL | Auth | Free rule | Notes |
 | --- | --- | --- | --- | --- |
 | `openrouter` | `https://openrouter.ai/api/v1` | bearer | `pricing_zero` | widest free pool; `/models` is public so sync costs nothing |
-| `opencode` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | Zen rejects bearer auth; `/models` cost is nested per-Mtok; promotions rotate out without notice |
-| `opencode-go` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | same endpoint/header as `opencode`; plan windows differ |
+| `opencode` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | Zen rejects bearer auth; `/models` cost is nested per-Mtok; promotions rotate out without notice; metered/quota-limited for `free` mode by default (allowlist to opt in) |
+| `opencode-go` | `https://opencode.ai/zen/v1` | `x-api-key` header | `pricing_zero` | same endpoint/header as `opencode`; plan quota is finite (metered for `free` mode by default; allowlist to opt in confirmed quota-free models) |
 | `copilot` | account host from `/copilot_internal/user` (this account: `https://api.individual.githubcopilot.com`) | `github_copilot` | `all` | monthly allowance (metered), not a rate limit; token refresh 5 min before expiry; direct fallback opt-in |
 | `apple` | `http://127.0.0.1:8790/v1` | none | `all` | on-device, 3800-token context, no tools/vision, last resort |
 | `groq` | `https://api.groq.com/openai/v1` | bearer | `pricing_zero` | very fast; free tier is per-model |

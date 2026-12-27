@@ -210,6 +210,7 @@ pub async fn bootstrap_with(
         scarcity: config.router.scarcity,
         scarcity_weight: config.router.scarcity_weight,
         numeric_heuristic: config.router.numeric_heuristic,
+        free_metered_allow: config.router.free_metered_allow.clone(),
     });
 
     let store_path = options

@@ -622,7 +622,8 @@ async fn models_and_admin_routes_are_authenticated() {
 }
 
 /// 14. Zen's nested model shape reaches the router: a free request with only
-/// the `opencode` preset configured picks a parsed free model.
+/// the `opencode` preset configured picks a parsed free model when it is
+/// explicitly allowlisted (opencode is metered/quota-limited by default).
 #[tokio::test]
 async fn free_mode_routes_to_a_zen_free_model_when_only_opencode_is_configured() {
     let fixture: Value =
@@ -635,6 +636,8 @@ async fn free_mode_routes_to_a_zen_free_model_when_only_opencode_is_configured()
         r#"
 [router]
 default_mode = "free"
+# opencode is metered/quota-limited for free mode by default; allow explicitly.
+free_metered_allow = ["opencode/*"]
 
 [providers.opencode]
 preset = "opencode"
