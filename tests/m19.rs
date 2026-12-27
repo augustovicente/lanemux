@@ -1157,7 +1157,11 @@ free = {{ kind = "all" }}
             .as_array()
             .expect("excluded")
             .iter()
-            .any(|e| e["provider"] == "copilot" && e["reason"].as_str().unwrap_or("").contains("metered/quota-limited")),
+            .any(|e| e["provider"] == "copilot"
+                && e["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("metered/quota-limited")),
         "metered provider should appear in excluded: {route}"
     );
 
