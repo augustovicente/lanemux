@@ -1609,6 +1609,9 @@ impl Router {
         if crate::catalog::is_meta_router(&endpoint.provider_id, &endpoint.model.id) {
             return Err("meta-router is not a model".to_owned());
         }
+        if mode.excludes_metered() && endpoint.metered {
+            return Err("metered/quota-limited provider excluded from free mode".to_owned());
+        }
         let proven = match &endpoint.admission {
             crate::catalog::AdmissionStatus::Passed => true,
             crate::catalog::AdmissionStatus::Unproven(_) => false,

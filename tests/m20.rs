@@ -1,8 +1,8 @@
 //! M20: `free` mode prefers unmetered zero-price pools.
 //!
 //! A metered provider costs nothing per token but has a finite allowance.
-//! `free` means unbounded, so it only falls back to a metered pool when no
-//! unmetered endpoint can serve the request.
+//! `free` means unbounded, so it excludes metered/quota-limited pools entirely.
+//! Quota-consuming upstreams must never be selected by free mode.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -166,27 +166,28 @@ fn free_prefers_a_slightly_weaker_unmetered_model() {
     assert_eq!(decision.model_id, "unmetered-a");
 }
 
-/// With only a metered model available, `free` still serves the request and
-/// labels the fallback in `why` and the warning header.
+/// With only a metered/quota-limited model available, `free` excludes it
+/// instead of consuming its allowance.
 #[test]
-fn free_falls_back_to_a_metered_model_and_says_so() {
+fn free_excludes_metered_model_even_when_it_is_the_only_option() {
     let catalog = catalog(
         vec![endpoint("copilot", "metered-b", zero(), true)],
         vec![provider("copilot", true)],
     );
     let router = router(vec![Mode::free()], quality(&[("metered-b", 0.80)]));
 
-    let decision = choose(&router, &catalog, "free").expect("metered fallback");
-    assert_eq!(decision.provider_id, "copilot", "{decision:?}");
-    assert!(decision.why.contains(&"metered-fallback".to_owned()));
-    assert_eq!(decision.warning.as_deref(), Some("metered-fallback"));
-    assert!(
-        decision
-            .header_value()
-            .contains("why=quality,metered-fallback"),
-        "{}",
-        decision.header_value()
-    );
+    match choose(&router, &catalog, "free") {
+        Err(RouteError::NoEligible { mode, excluded, .. }) => {
+            assert_eq!(mode, "free");
+            assert!(
+                excluded
+                    .iter()
+                    .any(|e| e.reason.contains("metered/quota-limited")),
+                "excluded: {excluded:?}"
+            );
+        }
+        other => panic!("expected NoEligible, got {other:?}"),
+    }
 }
 
 /// No eligible endpoint at all stays a 503.
@@ -254,10 +255,11 @@ fn a_custom_mode_treats_a_metered_model_normally() {
     );
 }
 
-/// The original invariant does not move: `free` never selects a priced model,
-/// whether or not a metered zero-price model is present.
+/// The original invariant does not move: `free` never selects a priced model.
+/// A metered zero-price model is also excluded now, so free mode returns no
+/// eligible candidate rather than draining a quota-limited pool.
 #[test]
-fn free_never_selects_a_priced_model() {
+fn free_never_selects_a_priced_or_metered_model() {
     let catalog = catalog(
         vec![
             endpoint("acme", "priced-model", priced(0.10, 0.20), false),
@@ -270,9 +272,20 @@ fn free_never_selects_a_priced_model() {
         quality(&[("priced-model", 0.95), ("metered-b", 0.70)]),
     );
 
-    let decision = choose(&router, &catalog, "free").expect("metered fallback");
-    assert_eq!(decision.provider_id, "copilot", "{decision:?}");
-    assert_eq!(decision.model_id, "metered-b");
+    match choose(&router, &catalog, "free") {
+        Err(RouteError::NoEligible { mode, excluded, .. }) => {
+            assert_eq!(mode, "free");
+            assert!(
+                excluded.iter().any(|e| e.provider == "acme"),
+                "priced should be excluded: {excluded:?}"
+            );
+            assert!(
+                excluded.iter().any(|e| e.provider == "copilot"),
+                "metered should be excluded: {excluded:?}"
+            );
+        }
+        other => panic!("expected NoEligible, got {other:?}"),
+    }
 }
 
 /// `metered` defaults to false; the Copilot preset sets it and an explicit
@@ -316,5 +329,11 @@ metered = true
     assert!(!by_id("custom").metered);
     assert!(by_id("forced").metered);
     assert!(lanemux::presets::get("copilot").expect("preset").metered);
+    assert!(
+        lanemux::presets::get("opencode-go")
+            .expect("preset")
+            .metered
+    );
+    assert!(!lanemux::presets::get("opencode").expect("preset").metered);
     assert!(!lanemux::presets::get("openrouter").expect("preset").metered);
 }

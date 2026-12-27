@@ -98,11 +98,15 @@ pub const PRESETS: &[Preset] = &[
             header: "x-api-key",
             env: "OPENCODE_API_KEY",
         },
+        // Go plan models are zero-priced but consume monthly/weekly plan quota.
+        // The free rule stays PricingZero (the catalog still sees them as free),
+        // but `metered` excludes them from `free` mode, which only allows
+        // genuinely quota-free upstreams.
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 100),
-        metered: false,
-        notes: "same endpoint and x-api-key header as opencode; plan windows differ",
+        metered: true,
+        notes: "same endpoint and x-api-key header as opencode; Go plan quota is finite (metered)",
     },
     Preset {
         name: "copilot",
