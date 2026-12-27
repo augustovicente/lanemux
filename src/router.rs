@@ -51,6 +51,14 @@ const SCARCITY_KNEE: f64 = 0.60;
 /// factor, so the best model remains reachable when the answer needs it.
 const HARD_REQUEST_SCARCITY_FLOOR: f64 = 0.98;
 
+/// Owner-confirmed quota-free opencode-go contributor models (monthly_usage null
+/// per https://opencode.ai/inference/go/v1/models). Kept explicit so the
+/// default can be audited; do not add models without owner confirmation.
+pub const DEFAULT_FREE_METERED_ALLOW: &[&str] = &[
+    "opencode-go/beam-contributor",
+    "opencode-go/iceman-contributor-free",
+];
+
 /// The scarcity penalty. `observed` is the state's remaining-fraction term:
 /// unbounded is 1.0, and a metered monthly window at 57% remaining is 0.342.
 /// The knee and the quadratic keep 95% remaining almost free while making
@@ -453,13 +461,20 @@ pub struct RoutingPolicy {
     pub free_metered_allow: Vec<String>,
 }
 
+pub fn default_free_metered_allow() -> Vec<String> {
+    DEFAULT_FREE_METERED_ALLOW
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect()
+}
+
 impl Default for RoutingPolicy {
     fn default() -> Self {
         Self {
             scarcity: true,
             scarcity_weight: SCARCITY_DEFAULT_WEIGHT,
             numeric_heuristic: true,
-            free_metered_allow: Vec::new(),
+            free_metered_allow: default_free_metered_allow(),
         }
     }
 }

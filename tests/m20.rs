@@ -456,3 +456,92 @@ fn opencode_zen_excluded_from_free_by_default_allowlist_admits_opencode_go() {
         );
     }
 }
+
+/// Default allowlist admits the owner-confirmed quota-free opencode-go
+/// contributor models, while opencode Zen remains excluded by default.
+#[test]
+fn default_free_metered_allowlist_admits_owner_confirmed_contributor_models() {
+    let mut beam = endpoint("opencode-go", "beam-contributor", zero(), true);
+    beam.provider_index = 0;
+    let mut iceman = endpoint("opencode-go", "iceman-contributor-free", zero(), true);
+    iceman.provider_index = 0;
+    let mut zen = endpoint("opencode", "kimi-k2.5-free", zero(), true);
+    zen.provider_index = 1;
+    let catalog = Catalog {
+        endpoints: vec![beam, iceman, zen],
+        providers: vec![
+            {
+                let mut p = provider("opencode-go", true);
+                p.model_count = 2;
+                p.free_count = 2;
+                p
+            },
+            provider("opencode", true),
+        ],
+    };
+    let req_body = json!({"messages":[{"role":"user","content":"hi"}]});
+
+    // Omitted/default policy admits the two contributor models.
+    let router = Router::configured(
+        vec![Mode::free(), Mode::low(), Mode::best()],
+        "free".to_owned(),
+        900,
+        30,
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    );
+    let req = router.request("free", None, &req_body).expect("request");
+    let decision = router
+        .choose_with(&req, &catalog, &lanemux::router::OpenState)
+        .expect("default allowlist should admit contributor models");
+    assert_eq!(decision.provider_id, "opencode-go");
+    assert!(
+        decision.model_id == "beam-contributor" || decision.model_id == "iceman-contributor-free",
+        "unexpected model: {}",
+        decision.model_id
+    );
+    assert!(decision.why.iter().any(|w| w == "metered-allowlisted"));
+
+    // Zen remains excluded even with default allowlist.
+    let zen_only = Catalog {
+        endpoints: vec![{
+            let mut z = endpoint("opencode", "kimi-k2.5-free", zero(), true);
+            z.provider_index = 0;
+            z
+        }],
+        providers: vec![provider("opencode", true)],
+    };
+    let err = router
+        .choose_with(&req, &zen_only, &lanemux::router::OpenState)
+        .unwrap_err();
+    let RouteError::NoEligible { excluded, .. } = err else {
+        panic!("expected NoEligible, got {err:?}");
+    };
+    assert!(
+        excluded[0]
+            .reason
+            .contains("metered/quota-limited provider excluded from free mode")
+    );
+
+    // Explicit empty allowlist disables defaults.
+    let router_empty = Router::configured(
+        vec![Mode::free(), Mode::low(), Mode::best()],
+        "free".to_owned(),
+        900,
+        30,
+        QualityTable::default(),
+        Arc::new(ManualClock::new(NOW)),
+    )
+    .with_policy(lanemux::router::RoutingPolicy {
+        scarcity: true,
+        scarcity_weight: 0.90,
+        numeric_heuristic: true,
+        free_metered_allow: Vec::new(),
+    });
+    let err = router_empty
+        .choose_with(&req, &catalog, &lanemux::router::OpenState)
+        .unwrap_err();
+    let RouteError::NoEligible { .. } = err else {
+        panic!("expected NoEligible with empty allowlist");
+    };
+}

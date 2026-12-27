@@ -258,12 +258,14 @@ impl Config {
             )));
         }
 
-        let free_metered_allow = router
-            .free_metered_allow
-            .into_iter()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>();
+        let free_metered_allow = match router.free_metered_allow {
+            Some(values) => values
+                .into_iter()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>(),
+            None => crate::router::default_free_metered_allow(),
+        };
 
         Ok(Self {
             server: server_config,
@@ -733,8 +735,9 @@ struct RawRouter {
     numeric_heuristic: Option<bool>,
     /// Provider/model ids or glob patterns admitted in `free` mode despite
     /// a metered provider (e.g. `"opencode-go/model-id"`, `"opencode-go/*"`).
+    /// Omitted = owner-confirmed defaults. Explicit empty list = allow none.
     #[serde(default)]
-    free_metered_allow: Vec<String>,
+    free_metered_allow: Option<Vec<String>>,
 }
 
 impl Default for RawRouter {
@@ -747,7 +750,7 @@ impl Default for RawRouter {
             scarcity: None,
             scarcity_weight: None,
             numeric_heuristic: None,
-            free_metered_allow: Vec::new(),
+            free_metered_allow: None,
         }
     }
 }

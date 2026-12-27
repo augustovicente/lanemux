@@ -64,18 +64,27 @@ mode cannot consume monthly/weekly pool quota. The exclusion reason is explicit
 router.free_metered_allow`). `low`, `best` and custom modes are unchanged and
 treat metered models normally.
 
-To admit specific models that are confirmed quota-free, add an allowlist:
+To admit specific models that are confirmed quota-free, use an allowlist:
 
 ```toml
 [router]
-# Provider/model ids or glob patterns. Default empty = no metered models in free mode.
-free_metered_allow = ["opencode-go/some-model-id", "opencode-go/*"]
+# Provider/model ids or glob patterns.
+# Omitted = built-in owner-confirmed defaults. Explicit [] = allow none.
+free_metered_allow = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
 ```
+
+Default (when omitted) is the owner-confirmed quota-free opencode-go contributor
+models: `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`
+(`monthly_usage: null` in the Go catalog). These are contributor/training models
+(terms/region/training caveats apply; check the Go catalog before relying on
+them). OpenCode Zen (`opencode`) remains metered-by-default with no default
+allowlist entry.
 
 Patterns match `provider/model`: an exact id matches one model, and a trailing
 `*` is a prefix glob (for example `opencode-go/*` allows every model from that
 provider). An allowlisted model is admitted in `free` mode and the decision
-marks it as `metered-allowlisted`.
+marks it as `metered-allowlisted`. Set `free_metered_allow = []` to disable the
+defaults.
 
 `doctor` prints the allowance for metered providers:
 

@@ -60,12 +60,17 @@ Specific models can be opted into `free` mode when confirmed quota-free:
 
 ```toml
 [router]
-free_metered_allow = ["opencode-go/some-model-id"] # or "opencode-go/*"
+# Omitted = built-in defaults. Explicit [] = allow none.
+free_metered_allow = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
 ```
 
 The allowlist matches `provider/model` ids or glob patterns with a trailing
-`*`. Default is empty (no metered models admitted in free mode). An allowlisted
-selection is marked `metered-allowlisted` in decision terms/warnings.
+`*`. When omitted, the default is the owner-confirmed quota-free opencode-go
+contributor models (`beam-contributor`, `iceman-contributor-free`; `monthly_usage: null`
+in the Go catalog). They are contributor/training models (terms/region/training
+caveats apply). OpenCode Zen (`opencode`) stays metered-by-default with no
+default allowlist entry. Set `free_metered_allow = []` to disable defaults. An
+allowlisted selection is marked `metered-allowlisted` in decision terms/warnings.
 
 Preset fields added after a block was written are reconciled, not ignored. A
 block that states fields (as generated blocks do, even though they carry no
