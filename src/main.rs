@@ -96,6 +96,10 @@ enum Command {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+
+        /// Show per-model attribution (from request records).
+        #[arg(long)]
+        by_model: bool,
     },
 
     ///
@@ -377,7 +381,12 @@ async fn main() -> anyhow::Result<()> {
             })
             .await?;
         }
-        Command::Spend { db, month, json } => {
+        Command::Spend {
+            db,
+            month,
+            json,
+            by_model,
+        } => {
             let path = db.unwrap_or_else(lanemux::store::default_db_path);
             let period = month.unwrap_or_else(|| {
                 let now = std::time::SystemTime::now()
@@ -386,14 +395,19 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or(0);
                 lanemux::clock::month_period(now)
             });
-            print_spend(&path, &period, json)?;
+            print_spend(&path, &period, json, by_model)?;
         }
     }
 
     Ok(())
 }
 
-fn print_spend(path: &std::path::Path, period: &str, json_output: bool) -> anyhow::Result<()> {
+fn print_spend(
+    path: &std::path::Path,
+    period: &str,
+    json_output: bool,
+    by_model: bool,
+) -> anyhow::Result<()> {
     if !path.exists() {
         anyhow::bail!(
             "no state database at {}; run `lanemux serve` first",
@@ -404,6 +418,13 @@ fn print_spend(path: &std::path::Path, period: &str, json_output: bool) -> anyho
     let rows = lanemux::store::spend_report(path, period)
         .map_err(|error| anyhow::anyhow!("reading spend from {}: {error}", path.display()))?;
     let (modes, providers) = lanemux::store::rollup(&rows);
+    let model_rows = if by_model {
+        lanemux::store::spend_by_model_report(path, period).map_err(|error| {
+            anyhow::anyhow!("reading per-model spend from {}: {error}", path.display())
+        })?
+    } else {
+        Vec::new()
+    };
 
     if json_output {
         let modes = modes
@@ -428,18 +449,32 @@ fn print_spend(path: &std::path::Path, period: &str, json_output: bool) -> anyho
                 })
             })
             .collect::<Vec<_>>();
-        println!(
-            "{}",
-            serde_json::json!({
-                "period": period,
-                "by_mode": modes,
-                "by_provider": providers,
-            })
-        );
+        let mut out = serde_json::json!({
+            "period": period,
+            "by_mode": modes,
+            "by_provider": providers,
+        });
+        if by_model {
+            let by_model_rows = model_rows
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "mode": row.mode,
+                        "provider": row.provider,
+                        "model": row.model,
+                        "usd": row.usd,
+                        "estimated_usd": row.estimated_usd,
+                        "requests": row.requests,
+                    })
+                })
+                .collect::<Vec<_>>();
+            out["by_model"] = serde_json::Value::Array(by_model_rows);
+        }
+        println!("{}", out);
         return Ok(());
     }
 
-    if rows.is_empty() {
+    if rows.is_empty() && model_rows.is_empty() {
         println!("{period} (UTC): no spend recorded");
         return Ok(());
     }
@@ -469,6 +504,26 @@ fn print_spend(path: &std::path::Path, period: &str, json_output: bool) -> anyho
             money(*estimated),
             requests
         );
+    }
+
+    if by_model {
+        println!();
+        println!("by model");
+        println!(
+            "{:<12} {:<16} {:<34} {:>12} {:>12} {:>10}",
+            "mode", "provider", "model", "spend", "estimated", "requests"
+        );
+        for row in &model_rows {
+            println!(
+                "{:<12} {:<16} {:<34} {:>12} {:>12} {:>10}",
+                row.mode,
+                row.provider,
+                row.model,
+                money(row.usd),
+                money(row.estimated_usd),
+                row.requests
+            );
+        }
     }
 
     let total: f64 = rows.iter().map(|row| row.usd).sum();

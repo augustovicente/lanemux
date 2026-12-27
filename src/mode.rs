@@ -282,6 +282,13 @@ impl Mode {
         self.id == "free"
     }
 
+    /// `free` admits only genuinely quota-free providers. A metered provider
+    /// (finite allowance / plan quota) is excluded entirely, not merely
+    /// demoted, so free mode cannot consume monthly or weekly quota.
+    pub fn excludes_metered(&self) -> bool {
+        self.id == "free"
+    }
+
     pub fn model_ids(&self) -> Vec<(String, Class)> {
         Class::ALL
             .into_iter()

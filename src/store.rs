@@ -170,6 +170,17 @@ pub struct SpendRecord {
     pub requests: u64,
 }
 
+/// Per-model spend attribution, derived from request records.
+#[derive(Debug, Clone)]
+pub struct SpendByModelRecord {
+    pub mode: String,
+    pub provider: String,
+    pub model: String,
+    pub usd: f64,
+    pub estimated_usd: f64,
+    pub requests: u64,
+}
+
 /// A catalog snapshot row.
 #[derive(Debug, Clone)]
 pub struct EndpointRecord {
@@ -606,6 +617,34 @@ impl Database {
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }
 
+    /// Per-model spend attribution for a month, derived from request records.
+    pub fn spend_by_model_report(&self, period: &str) -> rusqlite::Result<Vec<SpendByModelRecord>> {
+        let Some((start, end)) = period_bounds(period) else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self.conn.prepare(
+            "SELECT COALESCE(mode, '(none)'), provider, model,
+                    COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0),
+                    COALESCE(SUM(CASE WHEN estimated = 1 THEN COALESCE(cost_usd, 0.0) ELSE 0.0 END), 0.0),
+                    COUNT(*)
+             FROM requests
+             WHERE at >= ?1 AND at < ?2
+             GROUP BY COALESCE(mode, '(none)'), provider, model
+             ORDER BY mode ASC, provider ASC, model ASC",
+        )?;
+        let rows = statement.query_map(params![start, end], |row| {
+            Ok(SpendByModelRecord {
+                mode: row.get(0)?,
+                provider: row.get(1)?,
+                model: row.get(2)?,
+                usd: row.get(3)?,
+                estimated_usd: row.get(4)?,
+                requests: row.get::<_, i64>(5)? as u64,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }
+
     /// Read the spend table without the writer, for the CLI.
     pub fn open_readonly(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
@@ -804,6 +843,48 @@ pub fn spend_report(path: &Path, period: &str) -> Result<Vec<SpendRecord>, rusql
     database.spend_report(period)
 }
 
+pub fn spend_by_model_report(
+    path: &Path,
+    period: &str,
+) -> Result<Vec<SpendByModelRecord>, rusqlite::Error> {
+    let database = Database::open_readonly(path)?;
+    database.spend_by_model_report(period)
+}
+
+fn period_bounds(period: &str) -> Option<(i64, i64)> {
+    let (year_s, month_s) = period.split_once('-')?;
+    let year: i32 = year_s.parse().ok()?;
+    let month: u32 = month_s.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let start = ymd_to_epoch_ms(year, month, 1)?;
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let end = ymd_to_epoch_ms(next_year, next_month, 1)?;
+    Some((start, end))
+}
+
+fn ymd_to_epoch_ms(year: i32, month: u32, day: u32) -> Option<i64> {
+    // Civil days since Unix epoch (1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let (mp, carry) = if month > 2 {
+        (month - 3, 0i64)
+    } else {
+        (month + 9, 0i64)
+    };
+    let _ = carry;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+    Some(days * 86_400_000)
+}
+
 /// One display row: name, USD, estimated USD, request count.
 pub type SpendRollup = Vec<(String, f64, f64, u64)>;
 
@@ -976,5 +1057,57 @@ mod tests {
         assert_eq!(modes[1], ("low".to_owned(), 0.75, 0.1, 3));
         assert_eq!(providers[0], ("a".to_owned(), 0.5, 0.1, 11));
         assert_eq!(providers[1], ("b".to_owned(), 0.25, 0.0, 1));
+    }
+
+    #[test]
+    fn spend_by_model_groups_requests_by_mode_provider_and_model() {
+        let database = Database::open_in_memory().expect("db");
+        let at = epoch_ms(2026, 12, 15); // mid Dec 2026
+        for (mode, provider, model, cost, estimated) in [
+            ("free", "openrouter", "google/gemma-3-27b:free", 0.0, false),
+            ("free", "openrouter", "google/gemma-3-27b:free", 0.0, false),
+            ("free", "openrouter", "meta/llama-3.1:free", 0.0, false),
+            ("low", "groq", "llama-3.3-70b", 0.02, true),
+        ] {
+            database
+                .apply(&WriteOp::Request(RequestRecord {
+                    at,
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    mode: Some(mode.to_owned()),
+                    prompt_tokens: Some(10),
+                    completion_tokens: Some(20),
+                    cost_usd: Some(cost),
+                    estimated,
+                    latency_ms: Some(100),
+                    outcome: "ok".to_owned(),
+                    compression: None,
+                }))
+                .expect("request");
+        }
+
+        let rows = database.spend_by_model_report("2026-12").expect("report");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].mode, "free");
+        assert_eq!(rows[0].provider, "openrouter");
+        assert_eq!(rows[0].model, "google/gemma-3-27b:free");
+        assert_eq!(rows[0].requests, 2);
+        assert!((rows[0].usd - 0.0).abs() < 1e-9);
+
+        assert_eq!(rows[1].model, "meta/llama-3.1:free");
+        assert_eq!(rows[1].requests, 1);
+
+        assert_eq!(rows[2].mode, "low");
+        assert_eq!(rows[2].provider, "groq");
+        assert_eq!(rows[2].model, "llama-3.3-70b");
+        assert_eq!(rows[2].requests, 1);
+        assert!((rows[2].usd - 0.02).abs() < 1e-9);
+        assert!((rows[2].estimated_usd - 0.02).abs() < 1e-9);
+
+        // Different period returns nothing.
+        let empty = database
+            .spend_by_model_report("2026-11")
+            .expect("empty period");
+        assert!(empty.is_empty());
     }
 }

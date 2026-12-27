@@ -950,10 +950,11 @@ fn live_decision(router: &Router, mode: &str, catalog: &Catalog) -> (String, Str
     (decision.provider_id, decision.model_id, decision.score)
 }
 
-/// M19c: rank 1 is the endpoint the live router picks, even when a metered
-/// model scores higher and an unmetered one is available.
+/// Free mode excludes metered/quota-limited candidates entirely. With an
+/// unmetered option available, the preview and the live choice agree on it and
+/// the metered decoy is not a candidate.
 #[test]
-fn free_preview_rank_one_is_the_live_choice_with_a_metered_decoy() {
+fn free_preview_excludes_metered_decoy_and_matches_live_choice() {
     let catalog = metered_catalog(true);
     let router = router();
     let preview = router
@@ -967,63 +968,60 @@ fn free_preview_rank_one_is_the_live_choice_with_a_metered_decoy() {
         (provider.as_str(), model.as_str())
     );
     assert_eq!(top.provider, "openrouter");
-    assert!(!top.terms.demoted);
     assert_eq!(top.model, "gemma-7b");
-    assert!((top.effective_score - top.score).abs() < 1e-12);
     assert!((top.effective_score - decision_score).abs() < 1e-12);
-
-    let metered = preview
-        .candidates
-        .iter()
-        .find(|candidate| candidate.provider == "copilot")
-        .expect("metered candidate");
     assert!(
-        metered.score > top.score,
-        "the metered decoy must score higher"
-    );
-    assert!(
-        metered.effective_score < top.effective_score,
-        "the printed score must be below the unmetered winner"
-    );
-    assert!(
-        metered.effective_score < metered.score,
-        "the printed score must be the demoted one"
-    );
-    assert!(metered.why.contains(&"metered".to_owned()), "{metered:?}");
-    assert!(
-        metered
-            .why
+        !preview
+            .candidates
             .iter()
-            .any(|term| term.starts_with("deprioritised (raw ")),
-        "{metered:?}"
+            .any(|candidate| candidate.provider == "copilot"),
+        "metered/quota-limited provider must be excluded from free candidates: {:?}",
+        preview
+            .candidates
+            .iter()
+            .map(|c| (&c.provider, &c.model))
+            .collect::<Vec<_>>()
     );
-    assert_eq!(metered.rank, 2);
+    assert!(
+        preview
+            .excluded
+            .iter()
+            .any(|e| e.provider == "copilot" && e.reason.contains("metered/quota-limited")),
+        "metered provider should be reported as excluded: {:?}",
+        preview.excluded
+    );
 }
 
-/// M19c: with no unmetered candidate eligible, the metered model is rank 1,
-/// is the live choice, and says it is the fallback.
+/// With no unmetered candidate eligible, free mode has no candidates (metered
+/// is excluded, not used as fallback).
 #[test]
-fn free_preview_rank_one_is_a_metered_fallback_when_nothing_else_serves() {
+fn free_preview_excludes_metered_when_nothing_else_serves() {
     let catalog = metered_catalog(false);
     let router = router();
     let preview = router
         .route_preview("free", &catalog, &OpenState)
         .expect("free preview");
 
-    assert_eq!(preview.candidates.len(), 1);
-    let top = &preview.candidates[0];
-    let (provider, model, decision_score) = live_decision(&router, "free", &catalog);
-    assert_eq!(
-        (top.provider.as_str(), top.model.as_str()),
-        (provider.as_str(), model.as_str())
+    assert!(
+        preview.candidates.is_empty(),
+        "metered must not be a free candidate: {:?}",
+        preview.candidates
     );
-    assert_eq!(top.provider, "copilot");
-    assert!(top.terms.demoted);
-    assert!((top.effective_score - top.score).abs() < 1e-12);
-    assert!((top.effective_score - decision_score).abs() < 1e-12);
-    assert!(top.why.contains(&"metered".to_owned()), "{top:?}");
-    assert!(top.why.contains(&"metered-fallback".to_owned()), "{top:?}");
-    assert!(!top.why.contains(&"deprioritised".to_owned()), "{top:?}");
+    assert!(
+        preview
+            .excluded
+            .iter()
+            .any(|e| e.provider == "copilot" && e.reason.contains("metered/quota-limited")),
+        "metered provider should be reported as excluded: {:?}",
+        preview.excluded
+    );
+    let request = router
+        .request("free", None, &json!({}))
+        .expect("route request");
+    match router.choose_with(&request, &catalog, &OpenState) {
+        Err(lanemux::router::RouteError::NoEligible { mode, .. }) => assert_eq!(mode, "free"),
+        other => panic!("expected NoEligible, got {other:?}"),
+    }
 }
 
 /// M19c: `low` and `best` never demote a metered model, so the high-scoring
@@ -1146,28 +1144,25 @@ free = {{ kind = "all" }}
     let top = &route["candidates"][0];
     assert_eq!(top["provider"], "openrouter");
     assert_eq!(top["model"], "gemma-7b");
-    let metered = route["candidates"]
-        .as_array()
-        .expect("candidates")
-        .iter()
-        .find(|candidate| candidate["provider"] == "copilot")
-        .expect("metered candidate");
-    assert_eq!(metered["rank"], 2);
-    assert!(top["score"].is_number() && top["effective_score"].is_number());
-    let top_score = top["effective_score"].as_f64().expect("top effective");
-    let raw = metered["score"].as_f64().expect("metered raw");
-    let effective = metered["effective_score"]
-        .as_f64()
-        .expect("metered effective");
-    assert!(raw > effective, "{metered}");
-    assert!(effective < top_score, "{metered}");
-    let why = metered["why"].as_array().expect("why");
-    assert!(why.iter().any(|term| term == "metered"), "{metered}");
     assert!(
-        why.iter().any(|term| term
-            .as_str()
-            .is_some_and(|term| term.starts_with("deprioritised (raw "))),
-        "{metered}"
+        !route["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .any(|candidate| candidate["provider"] == "copilot"),
+        "metered/quota-limited provider must be excluded from free candidates: {route}"
+    );
+    assert!(
+        route["excluded"]
+            .as_array()
+            .expect("excluded")
+            .iter()
+            .any(|e| e["provider"] == "copilot"
+                && e["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("metered/quota-limited")),
+        "metered provider should appear in excluded: {route}"
     );
 
     let response = client
