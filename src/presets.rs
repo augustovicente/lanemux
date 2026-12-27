@@ -45,7 +45,9 @@ pub struct Preset {
     pub free: PresetFree,
     pub limits: PresetLimits,
     pub pricing: PricePreference,
-    /// Zero price per token, but a finite allowance. Only Copilot sets this.
+    /// Zero price per token, but a finite allowance/quota window. Providers
+    /// with metered pools are excluded from `free` mode unless explicitly
+    /// allowlisted by router.free_metered_allow.
     pub metered: bool,
     /// M0 quirks live next to the value that needs them.
     pub notes: &'static str,
@@ -84,12 +86,15 @@ pub const PRESETS: &[Preset] = &[
             header: "x-api-key",
             env: "OPENCODE_API_KEY",
         },
+        // Zen "free" models still consume OpenCode pool/quota in practice
+        // and can exhaust it, so treat the provider as metered/quota-limited
+        // for free-mode admission. Specific models can be opted in via
+        // router.free_metered_allow when confirmed quota-free.
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 100),
-        metered: false,
-        notes: "Zen reads x-api-key, not Authorization; /models prices are nested per Mtok; \
-                promotions rotate out without notice; 402 means evict, do not retry",
+        metered: true,
+        notes: "Zen reads x-api-key, not Authorization; /models prices are nested per Mtok;                 promotions rotate out without notice; 402 means evict, do not retry;                 treated as metered/quota-limited for free-mode admission (pool is finite)",
     },
     Preset {
         name: "opencode-go",
@@ -101,12 +106,13 @@ pub const PRESETS: &[Preset] = &[
         // Go plan models are zero-priced but consume monthly/weekly plan quota.
         // The free rule stays PricingZero (the catalog still sees them as free),
         // but `metered` excludes them from `free` mode, which only allows
-        // genuinely quota-free upstreams.
+        // genuinely quota-free upstreams. Specific quota-free models can be
+        // admitted via router.free_metered_allow once confirmed by the owner.
         free: PresetFree::PricingZero,
         pricing: PricePreference::Provider,
         limits: limits(20, 100),
         metered: true,
-        notes: "same endpoint and x-api-key header as opencode; Go plan quota is finite (metered)",
+        notes: "same endpoint and x-api-key header as opencode; Go plan quota is finite (metered);                 allow confirmed quota-free models via router.free_metered_allow",
     },
     Preset {
         name: "copilot",

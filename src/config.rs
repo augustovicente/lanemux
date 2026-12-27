@@ -121,6 +121,10 @@ pub struct RouterConfig {
     pub scarcity_weight: f64,
     /// Prefer reasoning-capable models for arithmetic/comparison requests.
     pub numeric_heuristic: bool,
+    /// Metered provider/model ids (or glob patterns like `opencode-go/*`)
+    /// admitted in `free` mode even though their provider is metered/quota-limited.
+    /// Default empty: no metered models are admitted in free mode.
+    pub free_metered_allow: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +258,15 @@ impl Config {
             )));
         }
 
+        let free_metered_allow = match router.free_metered_allow {
+            Some(values) => values
+                .into_iter()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>(),
+            None => crate::router::default_free_metered_allow(),
+        };
+
         Ok(Self {
             server: server_config,
             router: RouterConfig {
@@ -264,6 +277,7 @@ impl Config {
                 scarcity,
                 scarcity_weight,
                 numeric_heuristic: router.numeric_heuristic.unwrap_or(true),
+                free_metered_allow,
             },
             modes,
             providers,
@@ -719,6 +733,11 @@ struct RawRouter {
     scarcity: Option<String>,
     scarcity_weight: Option<f64>,
     numeric_heuristic: Option<bool>,
+    /// Provider/model ids or glob patterns admitted in `free` mode despite
+    /// a metered provider (e.g. `"opencode-go/model-id"`, `"opencode-go/*"`).
+    /// Omitted = owner-confirmed defaults. Explicit empty list = allow none.
+    #[serde(default)]
+    free_metered_allow: Option<Vec<String>>,
 }
 
 impl Default for RawRouter {
@@ -731,6 +750,7 @@ impl Default for RawRouter {
             scarcity: None,
             scarcity_weight: None,
             numeric_heuristic: None,
+            free_metered_allow: None,
         }
     }
 }

@@ -44,36 +44,53 @@ on_budget_end    = "degrade"                          # degrade | fail
 
 ### Metered providers
 
-Zero price per token does not always mean unbounded. Copilot's monthly
-allowance is free to call but finite, so deletion of the mode name would be a
-lie if `free` spent it. A provider may declare that shape:
+Zero price per token does not always mean unbounded. A provider can have a
+finite allowance or a shared pool/quota that is exhausted by traffic even when
+the per-token price is zero. A provider may declare that shape:
 
 ```toml
 [providers.copilot]
 preset = "copilot"
-metered = true        # zero price per token, but a finite allowance
+metered = true        # zero price per token, but a finite allowance/quota
 ```
 
-`metered` defaults to `false`; only the `copilot` preset sets it. It changes
-one thing: `free` prefers any unmetered zero-price model, regardless of a raw
-score gap, and falls back to a metered one only when nothing else can serve the
-request. That fallback is visible as `why=….metered-fallback` and
-`X-Lanemux-Warning: metered-fallback`. `low`, `best` and non-free custom modes
-treat metered models normally, and `free` still never selects a priced model.
-`doctor` prints the allowance:
+`metered` defaults to the preset value. The `copilot`, `opencode` (Zen, non-go)
+and `opencode-go` presets set it because their zero-price pools are
+quota-limited in practice.
+
+For the built-in `free` mode, metered providers are excluded by default so free
+mode cannot consume monthly/weekly pool quota. The exclusion reason is explicit
+(`metered/quota-limited provider excluded from free mode ... not in
+router.free_metered_allow`). `low`, `best` and custom modes are unchanged and
+treat metered models normally.
+
+To admit specific models that are confirmed quota-free, use an allowlist:
+
+```toml
+[router]
+# Provider/model ids or glob patterns.
+# Omitted = built-in owner-confirmed defaults. Explicit [] = allow none.
+free_metered_allow = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
+```
+
+Default (when omitted) is the owner-confirmed quota-free opencode-go contributor
+models: `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`
+(`monthly_usage: null` in the Go catalog). These are contributor/training models
+(terms/region/training caveats apply; check the Go catalog before relying on
+them). OpenCode Zen (`opencode`) remains metered-by-default with no default
+allowlist entry.
+
+Patterns match `provider/model`: an exact id matches one model, and a trailing
+`*` is a prefix glob (for example `opencode-go/*` allows every model from that
+provider). An allowlisted model is admitted in `free` mode and the decision
+marks it as `metered-allowlisted`. Set `free_metered_allow = []` to disable the
+defaults.
+
+`doctor` prints the allowance for metered providers:
 
 ```
 copilot: metered (51/200 this month)
 ```
-
-`lanemux models` applies the same demotion as the first key of its candidate
-order, so its rank 1 and the live choice name the same endpoint. Every metered
-row carries `metered` in `why`, plus `deprioritised` when an unmetered
-candidate exists or `metered-fallback` when none does; `terms.demoted` carries
-the same fact for machine readers. In a demoted row `SCORE` prints the
-effective score (projected below the lowest unmetered score) and `why` keeps
-the raw one; `effective_score` is the same value in JSON. `low` and `best`
-mark the row `metered` without a demotion, so `SCORE` and `score` stay equal.
 
 ### Compression
 

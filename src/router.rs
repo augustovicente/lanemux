@@ -51,6 +51,14 @@ const SCARCITY_KNEE: f64 = 0.60;
 /// factor, so the best model remains reachable when the answer needs it.
 const HARD_REQUEST_SCARCITY_FLOOR: f64 = 0.98;
 
+/// Owner-confirmed quota-free opencode-go contributor models (monthly_usage null
+/// per https://opencode.ai/inference/go/v1/models). Kept explicit so the
+/// default can be audited; do not add models without owner confirmation.
+pub const DEFAULT_FREE_METERED_ALLOW: &[&str] = &[
+    "opencode-go/beam-contributor",
+    "opencode-go/iceman-contributor-free",
+];
+
 /// The scarcity penalty. `observed` is the state's remaining-fraction term:
 /// unbounded is 1.0, and a metered monthly window at 57% remaining is 0.342.
 /// The knee and the quadratic keep 95% remaining almost free while making
@@ -442,11 +450,22 @@ pub struct ScoreWeights {
 }
 
 /// Tunables the router normally receives from `[router]`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RoutingPolicy {
     pub scarcity: bool,
     pub scarcity_weight: f64,
     pub numeric_heuristic: bool,
+    /// Provider/model ids or glob patterns that may be admitted in `free`
+    /// mode even when their provider is metered/quota-limited. Empty means
+    /// no metered models are admitted in free mode.
+    pub free_metered_allow: Vec<String>,
+}
+
+pub fn default_free_metered_allow() -> Vec<String> {
+    DEFAULT_FREE_METERED_ALLOW
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect()
 }
 
 impl Default for RoutingPolicy {
@@ -455,6 +474,7 @@ impl Default for RoutingPolicy {
             scarcity: true,
             scarcity_weight: SCARCITY_DEFAULT_WEIGHT,
             numeric_heuristic: true,
+            free_metered_allow: default_free_metered_allow(),
         }
     }
 }
@@ -626,7 +646,7 @@ pub struct RouteTerms {
     pub proven: bool,
     /// True when `free` demotes this metered candidate below every unmetered
     /// one. The raw score is unchanged; this is the first key of the effective
-    /// order, and `why` says `deprioritised` or `metered-fallback`.
+    /// order, and `why` says `deprioritised` or `metered-allowlisted`.
     pub demoted: bool,
     pub weights: ScoreWeights,
 }
@@ -925,6 +945,21 @@ impl Router {
         self
     }
 
+    fn is_free_metered_allowed(&self, provider: &str, model: &str) -> bool {
+        let target = format!("{provider}/{model}");
+        self.policy.free_metered_allow.iter().any(|pattern| {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                return false;
+            }
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                target.starts_with(prefix)
+            } else {
+                pattern == target
+            }
+        })
+    }
+
     pub fn modes(&self) -> &[Mode] {
         &self.modes
     }
@@ -1180,7 +1215,9 @@ impl Router {
             Some(if has_unmetered {
                 "deprioritised"
             } else {
-                "metered-fallback"
+                // No unmetered candidate survived; any metered one present in
+                // free mode was explicitly admitted by router.free_metered_allow.
+                "metered-allowlisted"
             })
         } else {
             None
@@ -1610,7 +1647,18 @@ impl Router {
             return Err("meta-router is not a model".to_owned());
         }
         if mode.excludes_metered() && endpoint.metered {
-            return Err("metered/quota-limited provider excluded from free mode".to_owned());
+            if self.is_free_metered_allowed(&endpoint.provider_id, &endpoint.model.id) {
+                tracing::debug!(
+                    provider = %endpoint.provider_id,
+                    model = %endpoint.model.id,
+                    "admitting metered model in free mode via router.free_metered_allow"
+                );
+            } else {
+                return Err(format!(
+                    "metered/quota-limited provider excluded from free mode (not in router.free_metered_allow): {}/{}",
+                    endpoint.provider_id, endpoint.model.id
+                ));
+            }
         }
         let proven = match &endpoint.admission {
             crate::catalog::AdmissionStatus::Passed => true,
@@ -1894,16 +1942,17 @@ impl Router {
         if why.is_empty() {
             why.push(objective_term(mode.objective).to_owned());
         }
-        // Only a `free` mode partitions its candidates, so a metered choice
-        // here means no unmetered endpoint could serve the request. Say so in
-        // both the decision terms and the warning header.
-        let metered_fallback = mode.prefers_unmetered() && chosen.metered;
-        if metered_fallback {
-            why.push("metered-fallback".to_owned());
+        // A metered choice in `free` mode means the model was explicitly
+        // admitted by router.free_metered_allow (non-allowlisted metered
+        // models are excluded at eligibility). Make that visible in both the
+        // decision terms and the warning header.
+        let metered_allowlisted = mode.excludes_metered() && chosen.metered;
+        if metered_allowlisted {
+            why.push("metered-allowlisted".to_owned());
         }
         let mut warnings = Vec::new();
-        if metered_fallback {
-            warnings.push("metered-fallback");
+        if metered_allowlisted {
+            warnings.push("metered-allowlisted");
         }
         if no_reasoning_capable {
             warnings.push("arithmetic-request-served-by-non-reasoning-model");
