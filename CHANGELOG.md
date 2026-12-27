@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.3
+
+- `free` mode now excludes metered/quota-limited providers entirely instead of
+  demoting them as a fallback, so it cannot consume monthly or weekly plan
+  allowance. The `opencode-go` preset is marked metered (Go plan quota) alongside
+  `copilot`, while non-metered zero-price upstreams stay eligible; metered
+  endpoints are reported in the exclusion list for `models` and `routes`. `low`,
+  `best`, and custom modes are unchanged.
+- `lanemux spend --by-model` shows per-model attribution from request records
+  in both table and `--json` output. Without the flag the JSON shape is
+  unchanged; with it, a `by_model` array is added with mode, provider, model,
+  spend, estimated spend, and request count.
+
 ## 0.1.2
 
 - A rate-limited upstream no longer ends the request. On a retryable upstream
