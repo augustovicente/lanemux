@@ -732,6 +732,76 @@ pub enum RouteError {
         excluded: Vec<Excluded>,
         retry_after: Option<u64>,
     },
+
+    #[error("{message}")]
+    QuotaExhausted {
+        model: String,
+        mode: String,
+        message: String,
+        retry_after: Option<u64>,
+        excluded: Vec<Excluded>,
+    },
+}
+
+/// If the no-eligible outcome is caused by quota exhaustion (rpd/rpm limit
+/// reached with a known reset), return a terminal quota error. This prevents
+/// clients from retrying a pool that cannot recover until reset.
+fn quota_exhaustion_error(
+    model: &str,
+    mode: &Mode,
+    catalog: &Catalog,
+    live: &dyn AdmissionState,
+    excluded: &[Excluded],
+) -> Option<RouteError> {
+    let mut exhausted: Vec<crate::state::QuotaExhaustion> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for endpoint in &catalog.endpoints {
+        if seen.insert(endpoint.provider_id.clone()) {
+            if let Some(ex) = live.quota_exhaustion(&endpoint.provider_id) {
+                // A configured zero limit means "no allowance" by config, not a
+                // runtime daily quota hit; keep the normal no-eligible path.
+                if ex.limit != Some(0) {
+                    exhausted.push(ex);
+                }
+            }
+        }
+    }
+    for entry in excluded {
+        if seen.insert(entry.provider.clone()) {
+            if let Some(ex) = live.quota_exhaustion(&entry.provider) {
+                if ex.limit != Some(0) {
+                    exhausted.push(ex);
+                }
+            }
+        }
+    }
+    if exhausted.is_empty() {
+        return None;
+    }
+
+    // Only surface as terminal quota exhaustion when quota is the blocker.
+    // Allow provider-level availability noise, but do not mask capability /
+    // price / config mismatches.
+    let has_non_quota_block = excluded.iter().any(|e| {
+        let r = e.reason.to_ascii_lowercase();
+        !(r.contains("quota exhausted")
+            || r.contains("unreachable")
+            || r.contains("no models")
+            || r.contains("provider exposed no models"))
+    });
+    if has_non_quota_block {
+        return None;
+    }
+
+    exhausted.sort_by_key(|e| (e.kind != crate::state::QuotaKind::Rpd, e.reset_at));
+    let ex = &exhausted[0];
+    Some(RouteError::QuotaExhausted {
+        model: model.to_owned(),
+        mode: mode.id.clone(),
+        message: ex.terminal_message(&mode.id),
+        retry_after: live.soonest_reset_secs(),
+        excluded: excluded.to_vec(),
+    })
 }
 
 /// Live state the router reads. Everything here is measured (M2) or in-memory
@@ -772,6 +842,12 @@ pub trait AdmissionState {
     }
 
     fn soonest_reset_secs(&self) -> Option<u64> {
+        None
+    }
+
+    /// Structured quota exhaustion detail, used to surface a terminal error
+    /// instead of a generic retryable no-eligible response.
+    fn quota_exhaustion(&self, _provider: &str) -> Option<crate::state::QuotaExhaustion> {
         None
     }
 }
@@ -1398,6 +1474,11 @@ impl Router {
                 });
             }
         }
+        if let Some(err) =
+            quota_exhaustion_error(&request.raw_model, mode, catalog, live, &excluded)
+        {
+            return Err(err);
+        }
         Err(RouteError::NoEligible {
             model: request.raw_model.clone(),
             mode: mode.id.clone(),
@@ -1653,6 +1734,10 @@ impl Router {
                     model = %endpoint.model.id,
                     "admitting metered model in free mode via router.free_metered_allow"
                 );
+            } else if let Some(exhaustion) = live.quota_exhaustion(&endpoint.provider_id) {
+                // Surface the real blocker: the quota is exhausted, so free mode
+                // cannot use this metered provider and retrying would be pointless.
+                return Err(exhaustion.reason());
             } else {
                 return Err(format!(
                     "metered/quota-limited provider excluded from free mode (not in router.free_metered_allow): {}/{}",
@@ -2838,5 +2923,178 @@ mod tests {
         ] {
             assert!(numeric_request(prompt), "{prompt}");
         }
+    }
+
+    #[test]
+    fn quota_exhausted_free_pool_returns_terminal_error() {
+        use crate::catalog::{AdmissionStatus, Catalog, Endpoint, ProviderStatus};
+        use crate::model::{Capabilities, UpstreamModel};
+        use crate::spec::FreeRule;
+
+        let model = UpstreamModel {
+            id: "qwen/qwen3-coder:free".to_owned(),
+            family: None,
+            context_length: Some(32768),
+            max_output_tokens: None,
+            text_output: true,
+            pricing: None,
+            supported_parameters: vec![],
+            capabilities: Capabilities {
+                tools: true,
+                vision: false,
+                json_schema: false,
+            },
+        };
+        let catalog = Catalog {
+            endpoints: vec![Endpoint {
+                provider_index: 0,
+                provider_id: "openrouter".to_owned(),
+                model,
+                free: true,
+                metered: true,
+                price: None,
+                admission: AdmissionStatus::Passed,
+                observed: None,
+            }],
+            providers: vec![ProviderStatus {
+                id: "openrouter".to_owned(),
+                base_url: "https://openrouter.ai/api/v1".to_owned(),
+                reachable: true,
+                model_count: 1,
+                free_count: 1,
+                error: None,
+                free_rule: FreeRule::IdSuffix(":free".to_owned()),
+                metered: true,
+            }],
+        };
+
+        struct QuotaState;
+        impl AdmissionState for QuotaState {
+            fn exclusion(
+                &self,
+                _provider: &str,
+                _model: &str,
+                _mode: Option<&Mode>,
+                _worst_case: f64,
+            ) -> Option<String> {
+                None
+            }
+
+            fn quota_exhaustion(&self, provider: &str) -> Option<crate::state::QuotaExhaustion> {
+                (provider == "openrouter").then(|| crate::state::QuotaExhaustion {
+                    provider: "openrouter".to_owned(),
+                    kind: crate::state::QuotaKind::Rpd,
+                    used: 50,
+                    limit: Some(50),
+                    reset_at: 1_735_689_600_000,
+                    learned: false,
+                })
+            }
+
+            fn soonest_reset_secs(&self) -> Option<u64> {
+                Some(3600)
+            }
+        }
+
+        let mode = Mode::free();
+        let excluded = vec![Excluded {
+            provider: "openrouter".to_owned(),
+            model: Some("qwen/qwen3-coder:free".to_owned()),
+            reason: "rpd quota exhausted (50/50 used, resets 2025-01-01T00:00:00Z)".to_owned(),
+        }];
+        let err = quota_exhaustion_error("free", &mode, &catalog, &QuotaState, &excluded)
+            .expect("quota error");
+        match err {
+            RouteError::QuotaExhausted {
+                message,
+                retry_after,
+                mode: err_mode,
+                ..
+            } => {
+                assert_eq!(err_mode, "free");
+                assert_eq!(
+                    message,
+                    "free daily quota exhausted (openrouter 50/50 rpd), resets at 2025-01-01T00:00:00Z"
+                );
+                assert_eq!(retry_after, Some(3600));
+            }
+            other => panic!("expected QuotaExhausted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quota_exhaustion_error_does_not_mask_capability_mismatch() {
+        use crate::catalog::{AdmissionStatus, Catalog, Endpoint, ProviderStatus};
+        use crate::model::{Capabilities, UpstreamModel};
+        use crate::spec::FreeRule;
+
+        let model = UpstreamModel {
+            id: "qwen/qwen3-coder:free".to_owned(),
+            family: None,
+            context_length: Some(32768),
+            max_output_tokens: None,
+            text_output: true,
+            pricing: None,
+            supported_parameters: vec![],
+            capabilities: Capabilities {
+                tools: true,
+                vision: false,
+                json_schema: false,
+            },
+        };
+        let catalog = Catalog {
+            endpoints: vec![Endpoint {
+                provider_index: 0,
+                provider_id: "openrouter".to_owned(),
+                model,
+                free: true,
+                metered: true,
+                price: None,
+                admission: AdmissionStatus::Passed,
+                observed: None,
+            }],
+            providers: vec![ProviderStatus {
+                id: "openrouter".to_owned(),
+                base_url: "https://openrouter.ai/api/v1".to_owned(),
+                reachable: true,
+                model_count: 1,
+                free_count: 1,
+                error: None,
+                free_rule: FreeRule::IdSuffix(":free".to_owned()),
+                metered: true,
+            }],
+        };
+
+        struct QuotaState;
+        impl AdmissionState for QuotaState {
+            fn exclusion(&self, _: &str, _: &str, _: Option<&Mode>, _: f64) -> Option<String> {
+                None
+            }
+            fn quota_exhaustion(&self, provider: &str) -> Option<crate::state::QuotaExhaustion> {
+                (provider == "openrouter").then(|| crate::state::QuotaExhaustion {
+                    provider: "openrouter".to_owned(),
+                    kind: crate::state::QuotaKind::Rpd,
+                    used: 50,
+                    limit: Some(50),
+                    reset_at: 1_735_689_600_000,
+                    learned: false,
+                })
+            }
+        }
+
+        let mode = Mode::free();
+        let excluded = vec![
+            Excluded {
+                provider: "openrouter".to_owned(),
+                model: Some("qwen/qwen3-coder:free".to_owned()),
+                reason: "rpd quota exhausted (50/50 used, resets 2025-01-01T00:00:00Z)".to_owned(),
+            },
+            Excluded {
+                provider: "other".to_owned(),
+                model: Some("m".to_owned()),
+                reason: "missing required capability: tool calling".to_owned(),
+            },
+        ];
+        assert!(quota_exhaustion_error("free", &mode, &catalog, &QuotaState, &excluded).is_none());
     }
 }

@@ -2295,6 +2295,24 @@ impl ApiError {
                 error.0.excluded = Some(Box::new(excluded_json(&excluded)));
                 error
             }
+            RouteError::QuotaExhausted {
+                model: _,
+                mode: _,
+                message,
+                retry_after,
+                excluded,
+            } => {
+                let mut error = Self::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "insufficient_quota",
+                    "quota_exhausted",
+                    message,
+                    "none/none why=quota-exhausted",
+                );
+                error.0.retry_after = retry_after;
+                error.0.excluded = Some(Box::new(excluded_json(&excluded)));
+                error
+            }
         }
     }
 
