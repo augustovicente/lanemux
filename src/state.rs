@@ -364,6 +364,78 @@ impl QuotaWindow {
     }
 }
 
+/// A currently exhausted quota window, with enough detail for a terminal
+/// routing error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaExhaustion {
+    pub provider: String,
+    pub kind: QuotaKind,
+    pub used: u64,
+    pub limit: Option<u64>,
+    /// Absolute reset time in unix ms.
+    pub reset_at: i64,
+    /// True when the window was learned from an upstream 429/402 rather than a
+    /// declared hard limit count.
+    pub learned: bool,
+}
+
+impl QuotaExhaustion {
+    pub fn reason(&self) -> String {
+        if self.learned {
+            format!(
+                "{} quota exhausted until {} (learned from upstream)",
+                self.kind.as_str(),
+                crate::clock::iso_utc(self.reset_at)
+            )
+        } else {
+            match self.limit {
+                Some(limit) => format!(
+                    "{} quota exhausted ({}/{} used, resets {})",
+                    self.kind.as_str(),
+                    self.used,
+                    limit,
+                    crate::clock::iso_utc(self.reset_at)
+                ),
+                None => format!(
+                    "{} quota exhausted (resets {})",
+                    self.kind.as_str(),
+                    crate::clock::iso_utc(self.reset_at)
+                ),
+            }
+        }
+    }
+
+    /// A short, user-facing terminal message.
+    pub fn terminal_message(&self, mode: &str) -> String {
+        let kind = self.kind.as_str();
+        let used_limit = match self.limit {
+            Some(limit) => format!("{}/{} {kind}", self.used, limit),
+            None => format!("{kind} quota"),
+        };
+        let reset = crate::clock::iso_utc(self.reset_at);
+        let daily = if self.kind == QuotaKind::Rpd {
+            " daily"
+        } else {
+            ""
+        };
+        if mode == "free" {
+            format!(
+                "free{daily} quota exhausted ({} {}), resets at {}",
+                self.provider, used_limit, reset
+            )
+        } else {
+            format!(
+                "quota exhausted for mode `{mode}` ({} {}), resets at {}",
+                self.provider, used_limit, reset
+            )
+        }
+    }
+
+    pub fn reset_at(&self) -> i64 {
+        self.reset_at
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProviderQuota {
     pub windows: HashMap<QuotaKind, QuotaWindow>,
@@ -1086,6 +1158,12 @@ impl RuntimeState {
     // ---- quota ---------------------------------------------------------
 
     pub fn quota_exclusion(&self, provider: &str) -> Option<String> {
+        self.quota_exhaustion(provider).map(|ex| ex.reason())
+    }
+
+    /// Structured quota exhaustion detail for a provider, if any window is
+    /// currently exhausted (hard limit reached or an upstream-learned cooldown).
+    pub fn quota_exhaustion(&self, provider: &str) -> Option<QuotaExhaustion> {
         let now = self.now_ms();
         // Roll expired windows before deciding: a minute that has passed must
         // not keep an endpoint out of the pool.
@@ -1100,22 +1178,26 @@ impl RuntimeState {
             };
             if let Some(until) = window.exhausted_until {
                 if until > now {
-                    return Some(format!(
-                        "{} quota exhausted until {} (learned from upstream)",
-                        kind.as_str(),
-                        crate::clock::iso_utc(until)
-                    ));
+                    return Some(QuotaExhaustion {
+                        provider: provider.to_owned(),
+                        kind,
+                        used: window.used,
+                        limit: window.limit,
+                        reset_at: until,
+                        learned: true,
+                    });
                 }
             }
             if let Some(limit) = window.limit {
                 if window.used >= limit {
-                    return Some(format!(
-                        "{} quota exhausted ({}/{} used, resets {})",
-                        kind.as_str(),
-                        window.used,
-                        limit,
-                        crate::clock::iso_utc(window.reset_at)
-                    ));
+                    return Some(QuotaExhaustion {
+                        provider: provider.to_owned(),
+                        kind,
+                        used: window.used,
+                        limit: Some(limit),
+                        reset_at: window.reset_at,
+                        learned: false,
+                    });
                 }
             }
         }
@@ -1478,6 +1560,10 @@ impl crate::router::AdmissionState for RuntimeState {
 
     fn soonest_reset_secs(&self) -> Option<u64> {
         RuntimeState::soonest_reset_secs(self)
+    }
+
+    fn quota_exhaustion(&self, provider: &str) -> Option<crate::state::QuotaExhaustion> {
+        RuntimeState::quota_exhaustion(self, provider)
     }
 }
 

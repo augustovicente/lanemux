@@ -492,7 +492,8 @@ pub async fn run(
                     skipped: true,
                 };
             }
-            let (probes, stop_sweep) = probe_endpoint(&provider, &endpoint, run_context, now).await;
+            let (probes, stop_sweep) =
+                probe_endpoint(&provider, &endpoint, run_context, now, runtime).await;
             if stop_sweep {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -529,10 +530,11 @@ async fn probe_endpoint(
     endpoint: &Endpoint,
     run_context: bool,
     now: i64,
+    runtime: Option<&RuntimeState>,
 ) -> (ProbeSet, bool) {
     let mut probes = ProbeSet::default();
 
-    let smoke = probe_smoke(provider, &endpoint.model.id).await;
+    let smoke = probe_smoke(provider, &endpoint.model.id, runtime).await;
     let stop_sweep = smoke.status == ProbeStatus::Inconclusive;
     let smoke_passed = smoke.status == ProbeStatus::Passed;
     probes.smoke = Some(probe(smoke, now));
@@ -540,24 +542,29 @@ async fn probe_endpoint(
         return (probes, stop_sweep);
     }
 
-    let tools = probe_tools(provider, &endpoint.model.id).await;
+    let tools = probe_tools(provider, &endpoint.model.id, runtime).await;
     let stop_sweep = stop_sweep || tools.status == ProbeStatus::Inconclusive;
     probes.tools = Some(probe(tools, now));
     if probes.tools.as_ref().is_some_and(Probe::inconclusive) {
         return (probes, stop_sweep);
     }
 
-    let json = probe_json(provider, &endpoint.model.id).await;
-    let stop_sweep = stop_sweep || json.status == ProbeStatus::Inconclusive;
-    let json_inconclusive = json.status == ProbeStatus::Inconclusive;
-    probes.json = Some(probe(json, now));
+    let json_probe = probe_json(provider, &endpoint.model.id, runtime).await;
+    let stop_sweep = stop_sweep || json_probe.status == ProbeStatus::Inconclusive;
+    let json_inconclusive = json_probe.status == ProbeStatus::Inconclusive;
+    probes.json = Some(probe(json_probe, now));
     if json_inconclusive {
         return (probes, stop_sweep);
     }
 
     if run_context && endpoint.model.context_length.unwrap_or(0) >= CONTEXT_PROBE_MIN {
-        let context =
-            probe_context(provider, &endpoint.model.id, endpoint.model.context_length).await;
+        let context = probe_context(
+            provider,
+            &endpoint.model.id,
+            endpoint.model.context_length,
+            runtime,
+        )
+        .await;
         let stop = context.status == ProbeStatus::Inconclusive;
         probes.context = Some(probe(context, now));
         return (probes, stop_sweep || stop);
@@ -610,14 +617,18 @@ fn inconclusive(
     }
 }
 
-async fn probe_smoke(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
+async fn probe_smoke(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    runtime: Option<&RuntimeState>,
+) -> ProbeResult {
     let body = json!({
         "model": model,
         "messages": [{"role": "user", "content": "Reply with the single word: ready."}],
         "max_tokens": 16,
         "temperature": 0
     });
-    match complete(provider, body).await {
+    match complete(provider, body, runtime).await {
         Ok(response) => {
             let message = message(&response);
             let content = message
@@ -639,7 +650,11 @@ async fn probe_smoke(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
     }
 }
 
-async fn probe_tools(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
+async fn probe_tools(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    runtime: Option<&RuntimeState>,
+) -> ProbeResult {
     let body = json!({
         "model": model,
         "messages": [{"role": "user", "content": "What time is it? Call get_time."}],
@@ -659,7 +674,7 @@ async fn probe_tools(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
         "max_tokens": 256,
         "temperature": 0
     });
-    let response = match complete(provider, body).await {
+    let response = match complete(provider, body, runtime).await {
         Ok(response) => response,
         Err(result) => return result,
     };
@@ -698,7 +713,11 @@ async fn probe_tools(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
     passed(Some("well-formed tool_calls".to_owned()))
 }
 
-async fn probe_json(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
+async fn probe_json(
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    runtime: Option<&RuntimeState>,
+) -> ProbeResult {
     let body = json!({
         "model": model,
         "messages": [{"role": "user", "content": "Return {\"ok\": true} as JSON."}],
@@ -718,7 +737,7 @@ async fn probe_json(provider: &Arc<dyn Provider>, model: &str) -> ProbeResult {
         "max_tokens": 64,
         "temperature": 0
     });
-    let response = match complete(provider, body).await {
+    let response = match complete(provider, body, runtime).await {
         Ok(response) => response,
         Err(result) => return result,
     };
@@ -738,6 +757,7 @@ async fn probe_context(
     provider: &Arc<dyn Provider>,
     model: &str,
     advertised: Option<u64>,
+    runtime: Option<&RuntimeState>,
 ) -> ProbeResult {
     let tokens = advertised.unwrap_or(0).min(CONTEXT_PROBE_MAX_TOKENS);
     if tokens == 0 {
@@ -753,7 +773,7 @@ async fn probe_context(
         "max_tokens": 8,
         "temperature": 0
     });
-    match complete(provider, body).await {
+    match complete(provider, body, runtime).await {
         Ok(response) => {
             let content = message(&response)
                 .get("content")
@@ -770,7 +790,29 @@ async fn probe_context(
     }
 }
 
-async fn complete(provider: &Arc<dyn Provider>, body: Value) -> Result<Value, ProbeResult> {
+async fn complete(
+    provider: &Arc<dyn Provider>,
+    body: Value,
+    runtime: Option<&RuntimeState>,
+) -> Result<Value, ProbeResult> {
+    if let Some(runtime) = runtime {
+        // Admission probes are real upstream requests. Count them against the
+        // provider quota and refuse to burn an exhausted / critically low budget
+        // (e.g. OpenRouter 50 rpd that free mode depends on).
+        if let Some(exhaustion) = runtime.quota_exhaustion(provider.id()) {
+            return Err(inconclusive(exhaustion.reason(), None));
+        }
+        if runtime.headroom(provider.id()) < ADMISSION_MIN_HEADROOM {
+            return Err(inconclusive(
+                format!(
+                    "provider quota headroom below {:.0}% for admission probes",
+                    ADMISSION_MIN_HEADROOM * 100.0
+                ),
+                None,
+            ));
+        }
+        runtime.take_quota(provider.id());
+    }
     let response = provider
         .chat(ChatRequest { body })
         .await
@@ -970,5 +1012,104 @@ mod tests {
             context: None,
         };
         assert!(probes.is_complete(&small));
+    }
+
+    #[tokio::test]
+    async fn exhausted_quota_does_not_probe_or_consume_budget() {
+        use crate::clock::ManualClock;
+        use crate::config::Config;
+        use crate::state::RuntimeState;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider(Arc<AtomicUsize>);
+        impl Provider for CountingProvider {
+            fn id(&self) -> &str {
+                "openrouter"
+            }
+            fn spec(&self) -> &crate::spec::ProviderSpec {
+                unreachable!("spec not needed in test")
+            }
+            fn list_models(
+                &self,
+            ) -> crate::provider::ProviderFuture<
+                '_,
+                Result<Vec<UpstreamModel>, crate::provider::UpstreamError>,
+            > {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn chat(
+                &self,
+                _request: ChatRequest,
+            ) -> crate::provider::ProviderFuture<
+                '_,
+                Result<crate::provider::ChatResponse, crate::provider::UpstreamError>,
+            > {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(crate::provider::UpstreamError::Server {
+                        message: "probe should not run".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let db = dir.join(format!("admission-quota-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let config = Config::parse(
+            r#"
+[router]
+default_mode = "free"
+
+[providers.openrouter]
+base_url = "http://127.0.0.1:9/v1"
+auth = { type = "none" }
+free = { kind = "all" }
+limits = { rpd = 50 }
+"#,
+        )
+        .expect("config");
+        let clock = Arc::new(ManualClock::new(1_735_689_600_000)); // 2025-01-01T00:00:00Z
+        let runtime = Arc::new(RuntimeState::open(&db, &config, clock).expect("state"));
+
+        // Exhaust the daily quota (50/50 used).
+        for _ in 0..50 {
+            runtime.take_quota("openrouter");
+        }
+        let before = runtime
+            .quota_exhaustion("openrouter")
+            .expect("quota should be exhausted")
+            .used;
+        assert_eq!(before, 50);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(CountingProvider(calls.clone()));
+        let result = complete(
+            &provider,
+            json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+            Some(runtime.as_ref()),
+        )
+        .await
+        .expect_err("should be gated");
+        assert_eq!(result.status, ProbeStatus::Inconclusive);
+        assert!(
+            result
+                .detail
+                .unwrap_or_default()
+                .contains("quota exhausted")
+        );
+
+        // The provider was never called and the quota counter did not change.
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let after = runtime
+            .quota_exhaustion("openrouter")
+            .expect("still exhausted")
+            .used;
+        assert_eq!(after, 50);
     }
 }
