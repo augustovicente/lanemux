@@ -770,7 +770,8 @@ fn parse_manual_model(
     supported_parameters.sort();
     supported_parameters.dedup();
 
-    let mut capabilities = crate::model::Capabilities::from_supported_parameters(&supported_parameters);
+    let mut capabilities =
+        crate::model::Capabilities::from_supported_parameters(&supported_parameters);
     if spec.tools == Some(true) {
         capabilities.tools = true;
     }

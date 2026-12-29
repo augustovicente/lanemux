@@ -31,7 +31,10 @@ impl Provider for EmptyProvider {
     fn list_models(&self) -> ProviderFuture<'_, Result<Vec<UpstreamModel>, UpstreamError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn chat(&self, _request: ChatRequest) -> ProviderFuture<'_, Result<ChatResponse, UpstreamError>> {
+    fn chat(
+        &self,
+        _request: ChatRequest,
+    ) -> ProviderFuture<'_, Result<ChatResponse, UpstreamError>> {
         Box::pin(async { Err(UpstreamError::Unimplemented("stub".to_owned())) })
     }
 }
@@ -70,7 +73,10 @@ manual_models = [
         .find(|p| p.id == "opencode-go")
         .expect("provider");
     assert_eq!(provider.manual_models.len(), 2);
-    assert_eq!(provider.manual_models[0].model.id, "iceman-contributor-free");
+    assert_eq!(
+        provider.manual_models[0].model.id,
+        "iceman-contributor-free"
+    );
     assert_eq!(provider.manual_models[1].model.id, "beam-contributor");
     assert_eq!(provider.manual_models[1].aliases, vec!["beam".to_owned()]);
     assert_eq!(provider.manual_models[1].model.context_length, Some(128000));
@@ -116,8 +122,14 @@ manual_models = [
         .iter()
         .map(|e| (e.provider_id.as_str(), e.model.id.as_str()))
         .collect::<Vec<_>>();
-    assert!(ids.contains(&("opencode-go", "iceman-contributor-free")), "manual iceman missing: {ids:?}");
-    assert!(ids.contains(&("opencode-go", "beam-contributor")), "manual beam missing: {ids:?}");
+    assert!(
+        ids.contains(&("opencode-go", "iceman-contributor-free")),
+        "manual iceman missing: {ids:?}"
+    );
+    assert!(
+        ids.contains(&("opencode-go", "beam-contributor")),
+        "manual beam missing: {ids:?}"
+    );
 
     // A sync that still sees no upstream models must not drop manual entries.
     catalog = catalog::sync(
@@ -145,7 +157,11 @@ manual_models = [
     // quota-free contributor models in free mode.
     let router = router();
     let req = router
-        .request("free", None, &json!({"messages":[{"role":"user","content":"hi"}]}))
+        .request(
+            "free",
+            None,
+            &json!({"messages":[{"role":"user","content":"hi"}]}),
+        )
         .expect("request");
     let decision = router
         .choose_with(&req, &catalog, &lanemux::router::OpenState)

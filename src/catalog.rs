@@ -502,7 +502,9 @@ mod tests {
                 Result<crate::provider::ChatResponse, crate::provider::UpstreamError>,
             > {
                 Box::pin(async {
-                    Err(crate::provider::UpstreamError::Unimplemented("stub".to_owned()))
+                    Err(crate::provider::UpstreamError::Unimplemented(
+                        "stub".to_owned(),
+                    ))
                 })
             }
         }
@@ -538,10 +540,13 @@ mod tests {
 
     #[test]
     fn manual_models_are_merged_when_missing_from_upstream() {
-        let providers = vec![spec_with_manual("opencode-go", vec![
-            manual_model("iceman-contributor-free"),
-            manual_model("beam-contributor"),
-        ])];
+        let providers = vec![spec_with_manual(
+            "opencode-go",
+            vec![
+                manual_model("iceman-contributor-free"),
+                manual_model("beam-contributor"),
+            ],
+        )];
         let data = vec![ProviderData {
             index: 0,
             id: "opencode-go".to_owned(),
@@ -553,7 +558,10 @@ mod tests {
                 context_length: None,
                 max_output_tokens: None,
                 text_output: true,
-                pricing: Some(Pricing { prompt: 0.0, completion: 0.0 }),
+                pricing: Some(Pricing {
+                    prompt: 0.0,
+                    completion: 0.0,
+                }),
                 supported_parameters: Vec::new(),
                 capabilities: Capabilities::default(),
             }],
@@ -617,7 +625,11 @@ mod tests {
             reachable: true,
         }];
         let catalog = assemble(&providers, data, &PriceBook::default());
-        let ids = catalog.endpoints.iter().map(|e| e.model.id.as_str()).collect::<Vec<_>>();
+        let ids = catalog
+            .endpoints
+            .iter()
+            .map(|e| e.model.id.as_str())
+            .collect::<Vec<_>>();
         assert!(ids.contains(&"canonical"));
         assert!(ids.contains(&"alias-one"));
     }
