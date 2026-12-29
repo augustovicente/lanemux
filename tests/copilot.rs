@@ -241,6 +241,7 @@ fn provider(base: &str, auth: Arc<CopilotAuth>) -> HttpProvider {
         pricing: ProviderPricing::default(),
         metered: false,
         direct_token_fallback: false,
+        manual_models: Vec::new(),
     };
     HttpProvider::with_copilot(
         spec,
@@ -1145,6 +1146,7 @@ async fn the_provider_factory_no_longer_reports_copilot_as_unimplemented() {
         pricing: ProviderPricing::default(),
         metered: false,
         direct_token_fallback: false,
+        manual_models: Vec::new(),
     };
     let provider =
         lanemux::server::build_provider(spec, lanemux::provider::build_client().expect("client"));

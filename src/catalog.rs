@@ -355,6 +355,26 @@ fn assemble(
         let spec = providers
             .get(provider.index)
             .map(|provider| provider.spec());
+
+        // Manual/config-declared models are merged in so they exist even when
+        // upstream /models sync does not return them. Upstream wins on
+        // collision (it has fresher metadata); manual entries fill gaps.
+        if let Some(spec) = spec {
+            for manual in &spec.manual_models {
+                for id in manual.ids() {
+                    if provider.models.iter().any(|model| model.id == id) {
+                        continue;
+                    }
+                    let mut model = manual.model.clone();
+                    model.id = id.to_owned();
+                    provider.models.push(model);
+                }
+            }
+            provider
+                .models
+                .sort_by(|left, right| left.id.cmp(&right.id));
+        }
+
         let mut free_count = 0;
 
         for model in &provider.models {
@@ -453,7 +473,153 @@ mod tests {
             pricing: Default::default(),
             metered: false,
             direct_token_fallback: false,
+            manual_models: Vec::new(),
         }))
+    }
+
+    fn spec_with_manual(id: &str, manual: Vec<crate::spec::ManualModelSpec>) -> Arc<dyn Provider> {
+        struct Stub(ProviderSpec);
+        impl Provider for Stub {
+            fn id(&self) -> &str {
+                &self.0.id
+            }
+            fn spec(&self) -> &ProviderSpec {
+                &self.0
+            }
+            fn list_models(
+                &self,
+            ) -> crate::provider::ProviderFuture<
+                '_,
+                Result<Vec<UpstreamModel>, crate::provider::UpstreamError>,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn chat(
+                &self,
+                _request: crate::provider::ChatRequest,
+            ) -> crate::provider::ProviderFuture<
+                '_,
+                Result<crate::provider::ChatResponse, crate::provider::UpstreamError>,
+            > {
+                Box::pin(async {
+                    Err(crate::provider::UpstreamError::Unimplemented("stub".to_owned()))
+                })
+            }
+        }
+        Arc::new(Stub(ProviderSpec {
+            id: id.to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            auth: AuthStrategy::None,
+            free: FreeRule::All,
+            limits: Default::default(),
+            headers: HeaderMap::new(),
+            pricing: Default::default(),
+            metered: false,
+            direct_token_fallback: false,
+            manual_models: manual,
+        }))
+    }
+
+    fn manual_model(id: &str) -> crate::spec::ManualModelSpec {
+        crate::spec::ManualModelSpec {
+            model: crate::model::UpstreamModel {
+                id: id.to_owned(),
+                family: None,
+                context_length: Some(128_000),
+                max_output_tokens: Some(8192),
+                text_output: true,
+                pricing: None,
+                supported_parameters: vec!["tools".to_owned()],
+                capabilities: Capabilities::from_supported_parameters(&["tools".to_owned()]),
+            },
+            aliases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn manual_models_are_merged_when_missing_from_upstream() {
+        let providers = vec![spec_with_manual("opencode-go", vec![
+            manual_model("iceman-contributor-free"),
+            manual_model("beam-contributor"),
+        ])];
+        let data = vec![ProviderData {
+            index: 0,
+            id: "opencode-go".to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            free_rule: FreeRule::PricingZero,
+            models: vec![crate::model::UpstreamModel {
+                id: "existing".to_owned(),
+                family: None,
+                context_length: None,
+                max_output_tokens: None,
+                text_output: true,
+                pricing: Some(Pricing { prompt: 0.0, completion: 0.0 }),
+                supported_parameters: Vec::new(),
+                capabilities: Capabilities::default(),
+            }],
+            error: None,
+            reachable: true,
+        }];
+
+        let catalog = assemble(&providers, data, &PriceBook::default());
+        let ids = catalog
+            .endpoints
+            .iter()
+            .map(|e| (e.provider_id.as_str(), e.model.id.as_str()))
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&("opencode-go", "beam-contributor")));
+        assert!(ids.contains(&("opencode-go", "iceman-contributor-free")));
+        assert!(ids.contains(&("opencode-go", "existing")));
+        // manual models present even though upstream did not return them
+        assert_eq!(catalog.endpoints.len(), 3);
+    }
+
+    #[test]
+    fn manual_models_do_not_override_upstream_model() {
+        let mut manual = manual_model("same");
+        manual.model.context_length = Some(1);
+        let providers = vec![spec_with_manual("acme", vec![manual])];
+        let data = vec![ProviderData {
+            index: 0,
+            id: "acme".to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            free_rule: FreeRule::All,
+            models: vec![crate::model::UpstreamModel {
+                id: "same".to_owned(),
+                family: None,
+                context_length: Some(999),
+                max_output_tokens: None,
+                text_output: true,
+                pricing: None,
+                supported_parameters: Vec::new(),
+                capabilities: Capabilities::default(),
+            }],
+            error: None,
+            reachable: true,
+        }];
+        let catalog = assemble(&providers, data, &PriceBook::default());
+        assert_eq!(catalog.endpoints.len(), 1);
+        assert_eq!(catalog.endpoints[0].model.context_length, Some(999));
+    }
+
+    #[test]
+    fn manual_model_aliases_are_added_as_catalog_entries() {
+        let mut manual = manual_model("canonical");
+        manual.aliases = vec!["alias-one".to_owned()];
+        let providers = vec![spec_with_manual("acme", vec![manual])];
+        let data = vec![ProviderData {
+            index: 0,
+            id: "acme".to_owned(),
+            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            free_rule: FreeRule::All,
+            models: Vec::new(),
+            error: None,
+            reachable: true,
+        }];
+        let catalog = assemble(&providers, data, &PriceBook::default());
+        let ids = catalog.endpoints.iter().map(|e| e.model.id.as_str()).collect::<Vec<_>>();
+        assert!(ids.contains(&"canonical"));
+        assert!(ids.contains(&"alias-one"));
     }
 
     #[test]
@@ -464,7 +630,7 @@ mod tests {
             id: "local".to_owned(),
             base_url: "http://127.0.0.1:9/v1".to_owned(),
             free_rule: FreeRule::All,
-            models: vec![UpstreamModel {
+            models: vec![crate::model::UpstreamModel {
                 id: "m".to_owned(),
                 family: None,
                 context_length: Some(4_096),
