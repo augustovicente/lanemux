@@ -115,6 +115,18 @@ key   = "env:GROQ_API_KEY"
 base_url = "http://localhost:8081/v1"
 auth     = { type = "none" }
 pricing  = { source = "all_free" }
+
+# Manual catalog entries: present even when /models sync does not return them.
+# Sync never drops them. Useful for quota-free or unlisted models.
+[[providers.opencode-go.manual_models]]
+id = "iceman-contributor-free"
+context_length = 128000
+pricing = { input = 0, output = 0 }   # USD per million tokens
+
+[[providers.opencode-go.manual_models]]
+id = "beam-contributor"
+context_length = 128000
+pricing = { input = 0, output = 0 }
 ```
 
 Presets: OpenRouter, OpenCode Zen, OpenCode Go, GitHub Copilot, Apple Intelligence, Groq, Cerebras, Together, Mistral, DeepSeek, Gemini, Ollama, LM Studio, vLLM, llama.cpp. Anything else that speaks OpenAI is four lines of TOML — no preset required.

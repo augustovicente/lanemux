@@ -830,6 +830,7 @@ async fn verify_one(
         },
         metered: detected.metered,
         direct_token_fallback: copilot_direct && detected.id == "copilot",
+        manual_models: Vec::new(),
     };
     let provider = HttpProvider::new(spec, client);
     match timeout(VERIFY_TIMEOUT, provider.list_models()).await {
@@ -3483,6 +3484,7 @@ fn build_runtime_providers(
                     pricing: Default::default(),
                     metered: detected.metered,
                     direct_token_fallback: false,
+                    manual_models: Vec::new(),
                 };
                 return Arc::new(UnavailableProvider::new(
                     spec,
@@ -3502,6 +3504,7 @@ fn build_runtime_providers(
                 },
                 metered: detected.metered,
                 direct_token_fallback: copilot_direct && detected.id == "copilot",
+                manual_models: Vec::new(),
             };
             Arc::new(HttpProvider::new(spec, client.clone())) as Arc<dyn Provider>
         })

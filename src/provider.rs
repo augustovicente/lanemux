@@ -680,6 +680,7 @@ mod tests {
             pricing: Default::default(),
             metered: false,
             direct_token_fallback: false,
+            manual_models: Vec::new(),
         };
         let error = map_provider_error(
             &spec,
@@ -710,6 +711,7 @@ mod tests {
             pricing: Default::default(),
             metered: false,
             direct_token_fallback: false,
+            manual_models: Vec::new(),
         };
         let message = map_provider_error(
             &spec,

@@ -351,6 +351,7 @@ mod tests {
             },
             metered: false,
             direct_token_fallback: false,
+            manual_models: Vec::new(),
         }
     }
 

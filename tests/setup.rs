@@ -429,6 +429,7 @@ free = {{ kind = "all" }}
         pricing: Default::default(),
         metered: false,
         direct_token_fallback: false,
+        manual_models: Vec::new(),
     };
     let provider: Arc<dyn Provider> =
         Arc::new(HttpProvider::new(spec, build_client().expect("client")));
@@ -1054,6 +1055,7 @@ free = {{ kind = "all" }}
         pricing: Default::default(),
         metered: false,
         direct_token_fallback: false,
+        manual_models: Vec::new(),
     };
     let provider: Arc<dyn Provider> =
         Arc::new(HttpProvider::new(spec, build_client().expect("client")));

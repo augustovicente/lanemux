@@ -680,6 +680,13 @@ fn build_provider(
         }
     }
 
+    let mut manual_models = Vec::new();
+    let mut raw_manual = raw.manual_models;
+    raw_manual.extend(raw.models);
+    for entry in raw_manual {
+        manual_models.push(parse_manual_model(&id, entry)?);
+    }
+
     Ok(Some(ProviderSpec {
         id,
         base_url,
@@ -690,7 +697,113 @@ fn build_provider(
         pricing,
         metered,
         direct_token_fallback,
+        manual_models,
     }))
+}
+
+fn parse_manual_model(
+    provider: &str,
+    raw: RawManualModel,
+) -> Result<crate::spec::ManualModelSpec, ConfigError> {
+    let spec = match raw {
+        RawManualModel::Id(id) => RawManualModelSpec {
+            id,
+            ..Default::default()
+        },
+        RawManualModel::Spec(spec) => spec,
+    };
+
+    let id = spec.id.trim().to_owned();
+    if id.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "provider `{provider}` has a manual model with an empty id"
+        )));
+    }
+
+    let mut aliases = Vec::new();
+    for alias in spec.aliases {
+        let alias = alias.trim().to_owned();
+        if alias.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "provider `{provider}` manual model `{id}` has an empty alias"
+            )));
+        }
+        if alias == id {
+            return Err(ConfigError::Invalid(format!(
+                "provider `{provider}` manual model `{id}` repeats the id as an alias"
+            )));
+        }
+        if aliases.iter().any(|existing: &String| existing == &alias) {
+            return Err(ConfigError::Invalid(format!(
+                "provider `{provider}` manual model `{id}` has a duplicate alias `{alias}`"
+            )));
+        }
+        aliases.push(alias);
+    }
+
+    let pricing = match spec.pricing {
+        Some(point) => {
+            if !point.input.is_finite() || point.input < 0.0 {
+                return Err(ConfigError::Invalid(format!(
+                    "provider `{provider}` manual model `{id}`: pricing.input must be finite and non-negative"
+                )));
+            }
+            if !point.output.is_finite() || point.output < 0.0 {
+                return Err(ConfigError::Invalid(format!(
+                    "provider `{provider}` manual model `{id}`: pricing.output must be finite and non-negative"
+                )));
+            }
+            Some(crate::model::Pricing {
+                prompt: point.input / 1_000_000.0,
+                completion: point.output / 1_000_000.0,
+            })
+        }
+        None => None,
+    };
+
+    let mut supported_parameters = spec
+        .supported_parameters
+        .into_iter()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    supported_parameters.sort();
+    supported_parameters.dedup();
+
+    let mut capabilities =
+        crate::model::Capabilities::from_supported_parameters(&supported_parameters);
+    if spec.tools == Some(true) {
+        capabilities.tools = true;
+    }
+    if spec.vision == Some(true) {
+        capabilities.vision = true;
+    }
+    if spec.json_schema == Some(true) {
+        capabilities.json_schema = true;
+    }
+    // Explicit false overrides are respected.
+    if spec.tools == Some(false) {
+        capabilities.tools = false;
+    }
+    if spec.vision == Some(false) {
+        capabilities.vision = false;
+    }
+    if spec.json_schema == Some(false) {
+        capabilities.json_schema = false;
+    }
+
+    let model = crate::model::UpstreamModel {
+        id: id.clone(),
+        family: None,
+        context_length: spec.context_length,
+        max_output_tokens: spec.max_output_tokens,
+        text_output: spec.text_output.unwrap_or(true),
+        pricing,
+        supported_parameters,
+        capabilities,
+    };
+
+    Ok(crate::spec::ManualModelSpec { model, aliases })
 }
 
 fn validate_base_url(id: &str, value: &str) -> Result<(), ConfigError> {
@@ -1175,6 +1288,32 @@ fn parse_max_request_cost(id: &str, value: RawMaxRequestCost) -> Result<Option<f
     Ok(parsed)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RawManualModel {
+    Id(String),
+    Spec(RawManualModelSpec),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawManualModelSpec {
+    id: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    context_length: Option<u64>,
+    max_output_tokens: Option<u64>,
+    /// Defaults to true when omitted.
+    text_output: Option<bool>,
+    /// USD per million tokens, like `[pricing.override]`.
+    pricing: Option<RawPricePoint>,
+    #[serde(default)]
+    supported_parameters: Vec<String>,
+    tools: Option<bool>,
+    vision: Option<bool>,
+    json_schema: Option<bool>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct RawProvider {
     id: Option<String>,
@@ -1192,6 +1331,15 @@ struct RawProvider {
     metered: Option<bool>,
     /// GitHub Copilot only, default false. Never read from the environment.
     direct_token_fallback: Option<bool>,
+    /// Models declared in config so they exist in the local catalog even when
+    /// provider /models sync does not return them. Merged safely; sync never
+    /// drops them.
+    #[serde(default)]
+    manual_models: Vec<RawManualModel>,
+    /// Back-compat alias: `models = [...]` is accepted the same as
+    /// `manual_models = [...]`.
+    #[serde(default)]
+    models: Vec<RawManualModel>,
 }
 
 #[derive(Debug, Default, Deserialize)]

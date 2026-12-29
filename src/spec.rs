@@ -143,6 +143,23 @@ pub struct ProviderPricing {
     pub overrides: HashMap<String, crate::model::Pricing>,
 }
 
+/// A model declared in config so it exists in the local catalog even when the
+/// upstream /models list does not return it. Merged during discover/sync and
+/// never dropped by a refresh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManualModelSpec {
+    pub model: UpstreamModel,
+    /// Extra IDs that should route to the same model definition.
+    pub aliases: Vec<String>,
+}
+
+impl ManualModelSpec {
+    /// The declared IDs (canonical + aliases) in catalog order.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.model.id.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+}
+
 impl Default for ProviderPricing {
     fn default() -> Self {
         Self {
@@ -172,6 +189,10 @@ pub struct ProviderSpec {
     /// credential when the exchange is unavailable. Off by default because it
     /// presents the credential as the VS Code Copilot client.
     pub direct_token_fallback: bool,
+    /// Models declared in config. They are merged into the local catalog even
+    /// when the upstream /models list does not return them, and sync never
+    /// drops them.
+    pub manual_models: Vec<ManualModelSpec>,
 }
 
 impl ProviderSpec {
